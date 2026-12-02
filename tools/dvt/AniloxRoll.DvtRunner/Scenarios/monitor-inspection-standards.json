@@ -161,6 +161,24 @@
       "TimeoutSeconds": 10
     },
     {
+      "Id": "column-normalization-sentinel",
+      "Contract": "S1",
+      "Title": "建立欄正規值變更基準",
+      "Action": "set-property",
+      "Target": "欄正規值",
+      "Value": "0.46",
+      "TimeoutSeconds": 10
+    },
+    {
+      "Id": "row-normalization-sentinel",
+      "Contract": "S1",
+      "Title": "建立列正規值變更基準",
+      "Action": "set-property",
+      "Target": "列正規值",
+      "Value": "0.82",
+      "TimeoutSeconds": 10
+    },
+    {
       "Id": "column-normalization",
       "Contract": "S1",
       "Title": "套用欄正規值",

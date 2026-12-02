@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -21,7 +22,9 @@ namespace IoBridge.Core
         private readonly SemaphoreSlim _txLock = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _connectLock = new SemaphoreSlim(1, 1);
         private readonly object _transportSync = new object();
+        private readonly BlockingIoWorker _ioWorker = new BlockingIoWorker();
         private long _disconnectGeneration;
+        private int _disposed;
 
         /// <summary>讀寫逾時（ms），預設 2000。由各 App 的 AppSettings 設定。</summary>
         public int ReadWriteTimeoutMs { get; set; } = 2000;
@@ -38,6 +41,7 @@ namespace IoBridge.Core
         /// <summary>Connects one socket at a time; Dispose invalidates an in-flight attempt.</summary>
         public async Task<bool> ConnectAsync(string ip, int port = 502, int timeoutMs = 5000)
         {
+            ThrowIfDisposed();
             // Capture before waiting: Dispose must also invalidate attempts already
             // queued behind another ConnectAsync, not only the active socket attempt.
             long generation = Interlocked.Read(ref _disconnectGeneration);
@@ -176,7 +180,7 @@ namespace IoBridge.Core
                 lock (_transportSync) client = _client;
                 if (client == null) throw new InvalidOperationException("Not connected");
 
-                return await Task.Run(
+                return await _ioWorker.RunAsync(
                     () => SendAndReceiveBlocking(
                         client,
                         send,
@@ -185,12 +189,12 @@ namespace IoBridge.Core
             }
             catch (SocketException)
             {
-                Dispose();
+                Disconnect();
                 throw;
             }
             catch (Exception)
             {
-                Dispose();
+                Disconnect();
                 throw;
             }
             finally
@@ -252,9 +256,22 @@ namespace IoBridge.Core
             }
         }
 
-        public void Dispose()
+        public void Disconnect()
         {
             CloseTransport(invalidatePendingConnect: true);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            CloseTransport(invalidatePendingConnect: true);
+            _ioWorker.Dispose();
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(IcpDasModbusTcpClient));
         }
 
         private void CloseTransport(bool invalidatePendingConnect)
@@ -297,6 +314,81 @@ namespace IoBridge.Core
             if (args == null) return;
             if (completed != null) args.Completed -= completed;
             try { args.Dispose(); } catch { }
+        }
+
+        private sealed class BlockingIoWorker : IDisposable
+        {
+            private readonly BlockingCollection<WorkItem> _queue =
+                new BlockingCollection<WorkItem>();
+            private readonly Thread _thread;
+            private int _disposed;
+
+            public BlockingIoWorker()
+            {
+                _thread = new Thread(Run)
+                {
+                    IsBackground = true,
+                    Name = "IoBridge.Modbus"
+                };
+                _thread.Start();
+            }
+
+            public Task<byte[]> RunAsync(Func<byte[]> operation)
+            {
+                if (operation == null) throw new ArgumentNullException(nameof(operation));
+                if (Volatile.Read(ref _disposed) != 0)
+                    return Task.FromException<byte[]>(
+                        new ObjectDisposedException(nameof(BlockingIoWorker)));
+
+                var item = new WorkItem(operation);
+                try
+                {
+                    _queue.Add(item);
+                }
+                catch (InvalidOperationException)
+                {
+                    item.Completion.TrySetException(
+                        new ObjectDisposedException(nameof(BlockingIoWorker)));
+                }
+                return item.Completion.Task;
+            }
+
+            private void Run()
+            {
+                foreach (WorkItem item in _queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        item.Completion.TrySetResult(item.Operation());
+                    }
+                    catch (Exception ex)
+                    {
+                        item.Completion.TrySetException(ex);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                _queue.CompleteAdding();
+                if (Thread.CurrentThread != _thread)
+                    _thread.Join(Math.Max(1000, 2 * 2000));
+                _queue.Dispose();
+            }
+
+            private sealed class WorkItem
+            {
+                public WorkItem(Func<byte[]> operation)
+                {
+                    Operation = operation;
+                    Completion = new TaskCompletionSource<byte[]>(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+
+                public Func<byte[]> Operation { get; }
+                public TaskCompletionSource<byte[]> Completion { get; }
+            }
         }
 
     }

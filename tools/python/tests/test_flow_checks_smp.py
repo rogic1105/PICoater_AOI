@@ -1964,6 +1964,8 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
         report = LiveFlowValidator().validate(
             session(
                 "background capture begin output=disabled",
+                "background capture waiting head-probe timeoutMs=4500",
+                "capture head guard path=verified-standby cams=1,2 aligned=True",
                 "capture gate open cams=2 warm=True",
                 "capture first-set ready path=verified-standby cams=1,2 aligned=True",
                 "background capture sampling start duration=3s",
@@ -1978,6 +1980,20 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.PASS,
+            result(report, "F8.background-capture").status,
+        )
+
+    def test_background_capture_without_admission_evidence_fails(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "background capture begin output=disabled",
+                "background capture sampling start duration=3s",
+                "background capture sampling complete durationMs=3001 frames=cam1:30",
+                "background capture end output=disabled result=ok",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
             result(report, "F8.background-capture").status,
         )
 
@@ -2575,6 +2591,7 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
     def test_live_column_range_stays_fixed_across_data_redraws(self):
         report = LiveFlowValidator().validate(
             session(
+                "capture gate open cams=2 warm=True",
                 "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
                 "LC colRange source=data target=-10.00~2510.00 "
                 "axis=20.00~2400.00/view=20.00~2400.00 plot=1.20~95.60",
@@ -2594,6 +2611,7 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
     def test_live_column_range_jump_after_bootstrap_fails(self):
         report = LiveFlowValidator().validate(
             session(
+                "capture gate open cams=2 warm=True",
                 "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
                 "LC colRange source=data target=-10.00~2510.00 "
                 "axis=20.00~2400.00/view=20.00~2400.00 plot=1.20~95.60",
@@ -2613,6 +2631,7 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
     def test_live_column_data_redraw_must_match_latest_view_sample(self):
         report = LiveFlowValidator().validate(
             session(
+                "capture gate open cams=2 warm=True",
                 "LC mainRange viewX=-800.00~1550.00 viewY=5000.00~0.00",
                 "LC colRange source=view target=-800.00~1550.00 "
                 "axis=-750.00~1400.00/view=-750.00~1400.00 plot=1.50~93.50",
@@ -2629,9 +2648,33 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
             result(report, "F2.column-range-stability").status,
         )
 
+    def test_live_column_range_does_not_pair_across_capture_reset(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-65.00~2534.99 viewY=5000.00~0.00",
+                "LC colRange source=view target=-65.00~2534.99 "
+                "axis=-65.00~2534.99/view=-65.00~2534.99 plot=1.50~93.50",
+                "capture charts reset reason=start-grab",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=view target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "F2.column-range-stability").status,
+        )
+
     def test_live_column_range_can_change_by_wheel_without_data_reset(self):
         report = LiveFlowValidator().validate(
             session(
+                "capture gate open cams=2 warm=True",
                 "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
                 "LC colRange source=view target=-10.00~2510.00 "
                 "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
@@ -2655,6 +2698,25 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
 
     def test_live_column_range_old_trace_is_not_covered(self):
         report = LiveFlowValidator().validate(session("LC row rowView dir=TopToBottom"))
+        self.assertEqual(
+            CheckStatus.NOT_COVERED,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_outside_capture_is_not_covered(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
+                "LC colRange source=view target=-10.00~2510.00 "
+                "axis=-10.00~2510.00/view=-10.00~2510.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+            )
+        )
         self.assertEqual(
             CheckStatus.NOT_COVERED,
             result(report, "F2.column-range-stability").status,

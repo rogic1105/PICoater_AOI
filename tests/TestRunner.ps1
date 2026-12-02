@@ -573,7 +573,8 @@ function Invoke-DvtScenario {
                     "medianPrivate:{14}MB postExpansionPrivate:{15}MB " +
                     "postExpansionSeconds={16} largestPrivateStepMB={17} " +
                     "cyclic={18} troughDeltaMB={19} troughRateMBPerHour={20} " +
-                    "handles:{21} observer=external") -f
+                    "handles:{21} shutdownSamplesExcluded={22} " +
+                    "observer=external") -f
                     $resourceSamples.Count,
                     $first.PrivateMB, $last.PrivateMB, $maxPrivate,
                     $first.Handles, $last.Handles, $maxHandles,
@@ -583,7 +584,8 @@ function Invoke-DvtScenario {
                     $privateRatePerHour, $medianPrivateRatePerHour,
                     $postExpansionRatePerHour, $postExpansionSeconds,
                     $largestPrivateStep, $resourceTrend.CyclicExpansion,
-                    $cycleTroughDelta, $cycleTroughRate, $handleRatePerHour)
+                    $cycleTroughDelta, $cycleTroughRate, $handleRatePerHour,
+                    $resourceTrend.ExcludedShutdownSamples)
 
                 $privateLeak = $resourceTrend.PrivateLeak
                 $handleRateLeak =

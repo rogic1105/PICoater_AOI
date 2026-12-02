@@ -48,7 +48,8 @@ ReconnectTick
 - connect 使用 `SocketAsyncEventArgs`，不得退回 `TcpClient.ConnectAsync` + timeout Close；後者在 .NET Framework
   會讓晚到 `TcpClient.EndConnect` 產生 first-chance `ObjectDisposedException/NullReferenceException`。Connect timeout
   關 socket 後須等 SAEA completion，再解除事件並 Dispose args。
-- `Dispose` 會遞增 transport generation；進行中的 connect 即使晚到成功也不得重新發布 socket（切 IP/關程式競態）。
+- `Disconnect` 會遞增 transport generation；進行中的 connect 即使晚到成功也不得重新發布 socket，
+  並保留單一 blocking-I/O worker 供重連使用。`Dispose` 只用於 controller 最終退場，另須收掉 worker。
 - `IoGrabController.IsConnected` 是安全交握完成後的 accepted gate；抓取/MURA 業務輸出一律讀這個狀態，
   不得直接用底層 `_plc.IsConnected`。底層狀態只供 transport 生命週期（背景 poll/reconnect 與停止清輸出）使用。
 - app 先開、IO 後上電必須能自行恢復，不得要求重開 app。共用 log 目錄的 `io-*.log` 於第 1 次及每 10 次失敗留下

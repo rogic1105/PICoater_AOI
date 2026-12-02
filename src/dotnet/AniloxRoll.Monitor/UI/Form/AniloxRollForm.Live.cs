@@ -139,6 +139,33 @@ namespace AniloxRoll.Monitor.Forms
                     return false;
                 }
 
+                _captureStartCommitted = false;
+                int firstSetTimeoutMs =
+                    _liveCameraManager.GetCaptureFirstSetTimeoutMs();
+                if (!_liveCameraManager.OpenCaptureGate())
+                {
+                    _liveCameraManager.StopGrab();
+                    LightTurnOff();
+                    UpdateGrabButton(false);
+                    return false;
+                }
+                UpdateGrabButton(true);
+
+                bool headProbeReady =
+                    await _liveCameraManager.WaitForCaptureHeadProbeReadyAsync(
+                        firstSetTimeoutMs);
+                if (!headProbeReady || !_liveCameraManager.IsLiveGrabbing)
+                {
+                    FlowTrace.Log(
+                        $"capture start deferred reason=head-probe-not-ready " +
+                        $"timeoutMs={firstSetTimeoutMs}");
+                    if (_liveCameraManager.IsLiveGrabbing)
+                        _liveCameraManager.StopGrab();
+                    LightTurnOff();
+                    UpdateGrabButton(false);
+                    return false;
+                }
+
                 _currentGrabId = _inspectionLogService.NextGrabId();
                 DateTime captureDate = DateTime.Now;
                 _currentGrabCaptureDate = captureDate;
@@ -180,18 +207,21 @@ namespace AniloxRoll.Monitor.Forms
                     heightLimitRows,
                     _currentGrabId);
 
-                if (!_liveCameraManager.OpenCaptureGate())
+                if (!_liveCameraManager.CommitCaptureOutput())
                 {
                     _captureStopCoordinator.Cancel();
+                    _captureLayouts.TryRemove(_currentGrabId, out _);
                     _liveCameraManager.StopGrab();
+                    await CleanupAbortedCaptureOutputsAsync(
+                        _currentGrabId,
+                        _currentGrabCaptureDate,
+                        "output-commit-rejected");
+                    _currentGrabId = string.Empty;
                     LightTurnOff();
                     UpdateGrabButton(false);
                     return false;
                 }
-                UpdateGrabButton(true);
 
-                int firstSetTimeoutMs =
-                    _liveCameraManager.GetCaptureFirstSetTimeoutMs();
                 bool firstSetReady =
                     await _liveCameraManager.WaitForCaptureFirstSetReadyAsync(
                         firstSetTimeoutMs);
@@ -217,6 +247,7 @@ namespace AniloxRoll.Monitor.Forms
                     return false;
                 }
 
+                _captureStartCommitted = true;
                 if (activateTimeAfterFirstSet)
                     _captureStopCoordinator.ActivateTimeAfterFirstSet();
             }
@@ -228,22 +259,34 @@ namespace AniloxRoll.Monitor.Forms
                 _ = Task.Run(() => LightTurnOff());   // 序列埠寫入不佔 UI（[UiStack] 抓到停止時卡在 SerialStream.Write）
                 string completedGrabId = _currentGrabId;
                 DateTime completedCaptureDate = _currentGrabCaptureDate;
+                bool captureCommitted = _captureStartCommitted;
+                _captureStartCommitted = false;
+                _currentGrabId = string.Empty;
                 CaptureLayoutSnapshot finalLayout =
                     CaptureLayoutSnapshot.FromSettings(
                         completedGrabId, _settings, DateTime.Now);
-                if (finalLayout != null)
+                if (captureCommitted && finalLayout != null)
                 {
                     _captureLayouts[completedGrabId] = finalLayout;
                     _inspectionLogService?.WriteFinalLayout(
                         finalLayout, completedCaptureDate);
                 }
-                ApplyFinalCaptureLayout(finalLayout);
-                if (_settings?.EnableAutoCapture == true)
+                if (captureCommitted)
+                    ApplyFinalCaptureLayout(finalLayout);
+                if (captureCommitted && _settings?.EnableAutoCapture == true)
                     _ = FinalizeCaptureOutputsAsync(completedGrabId, completedCaptureDate);
-                else
+                else if (captureCommitted)
                 {
                     _captureLayouts.TryRemove(completedGrabId, out _);
                     TriggerRetentionAndFlagAsync();
+                }
+                else if (!string.IsNullOrWhiteSpace(completedGrabId))
+                {
+                    _captureLayouts.TryRemove(completedGrabId, out _);
+                    await CleanupAbortedCaptureOutputsAsync(
+                        completedGrabId,
+                        completedCaptureDate,
+                        "start-not-committed");
                 }
                 _muraExceedLatch[0] = _muraExceedLatch[1] = false;
                 _outputHealthService?.Resolve("MuraExceed.v");
@@ -260,6 +303,44 @@ namespace AniloxRoll.Monitor.Forms
         }
 
         /// <summary>狀態機只送 terminal intent；實際停止仍走共用命令，保留燈號、retention、MURA 與 IO 收尾。</summary>
+        private async Task CleanupAbortedCaptureOutputsAsync(
+            string grabId,
+            DateTime captureDate,
+            string reason)
+        {
+            const int saveDrainTimeoutMs = 30000;
+            try
+            {
+                bool drained = await _liveCameraManager.WaitForCaptureSavesAsync(
+                    grabId, saveDrainTimeoutMs);
+                if (!drained)
+                    throw new TimeoutException(
+                        $"Capture save drain exceeded {saveDrainTimeoutMs}ms.");
+
+                string captureRoot = _settings?.CaptureRootPath ?? string.Empty;
+                string archivePath = CaptureStoragePaths.GrabArchive(
+                    captureRoot, captureDate, grabId);
+                bool archiveDeleted = CaptureArchiveStore.DeleteArchive(archivePath);
+                int csvRowsDeleted = _inspectionLogService?.RemoveGrabRecords(
+                    grabId, captureDate) ?? 0;
+                FlowTrace.Log(
+                    $"capture output aborted grab={grabId} reason={reason} " +
+                    $"drained=True archiveDeleted={archiveDeleted} " +
+                    $"csvRowsDeleted={csvRowsDeleted}");
+            }
+            catch (Exception ex)
+            {
+                string error = ex.GetType().Name + ": " + ex.Message;
+                FlowTrace.Log(
+                    $"capture abort cleanup failed grab={grabId} reason={reason} " +
+                    $"error={error}");
+                _outputHealthService?.Report(
+                    "CaptureAbortCleanupFailure",
+                    OutputHealthSeverity.OutputFault,
+                    $"Capture {grabId} abort cleanup failed: {error}");
+            }
+        }
+
         private async void HandleCaptureStopRequested(
             CaptureStopRequest request)
         {

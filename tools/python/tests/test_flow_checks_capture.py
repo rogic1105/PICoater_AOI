@@ -180,6 +180,70 @@ class CaptureFlowValidatorTests(unittest.TestCase):
 
         self.assertEqual(CheckStatus.FAIL, finalize.status)
 
+    def test_rejected_start_with_drained_cleanup_is_terminal(self):
+        common_plan = (
+            " root=D:\\Anilox\\Captures imageDir=x csv=y "
+            "archive={0}.acap "
+            "assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r "
+            "preview=1920x1080x3 scale=5"
+        )
+        session = FlowSession(
+            Path("synthetic.log"),
+            [
+                FlowLine(
+                    0, "00:00:00.000", 1,
+                    "capture plan grab=260821-031801" + common_plan.format("260821-031801"),
+                ),
+                FlowLine(
+                    1, "00:00:01.000", 1,
+                    "capture output aborted grab=260821-031801 "
+                    "reason=start-not-committed drained=True "
+                    "archiveDeleted=True csvRowsDeleted=1",
+                ),
+                FlowLine(
+                    2, "00:00:02.000", 1,
+                    "capture plan grab=260821-031802" + common_plan.format("260821-031802"),
+                ),
+                FlowLine(
+                    3, "00:00:03.000", 1,
+                    "capture report cache grab=260821-031802 "
+                    "summary=queued peakIndex=ok captures=20 merged=20 align=tick ms=4",
+                ),
+                FlowLine(
+                    4, "00:00:04.000", 1,
+                    "capture finalize grab=260821-031802 "
+                    "archive=D:\\Anilox\\260821-031802.acap "
+                    "atlas=3 atlasBytes=1234 remoteFiles=2",
+                ),
+            ],
+        )
+
+        report = CaptureFlowValidator().validate(session)
+        abort = next(item for item in report.results if item.rule == "C3.abort-cleanup")
+        finalize = next(item for item in report.results if item.rule == "C3.finalize")
+        report_cache = next(
+            item for item in report.results if item.rule == "C3.report-cache"
+        )
+        self.assertEqual(CheckStatus.PASS, abort.status)
+        self.assertEqual(CheckStatus.PASS, finalize.status)
+        self.assertEqual(CheckStatus.PASS, report_cache.status)
+
+    def test_rejected_start_without_cleanup_evidence_fails(self):
+        session = FlowSession(
+            Path("synthetic.log"),
+            [
+                FlowLine(
+                    0, "00:00:00.000", 1,
+                    "capture output aborted grab=260821-031801 "
+                    "reason=start-not-committed",
+                )
+            ],
+        )
+
+        report = CaptureFlowValidator().validate(session)
+        abort = next(item for item in report.results if item.rule == "C3.abort-cleanup")
+        self.assertEqual(CheckStatus.FAIL, abort.status)
+
     def test_final_layout_with_pending_change_passes(self):
         session = FlowSession(
             Path("synthetic.log"),

@@ -241,7 +241,8 @@ unsigned elapsed 計算；程式連續運行超過 24.9 天後仍須持續輸出
 | State | Event | Next State | Action |
 |---|---|---|---|
 | Closed | Arm/Open | AwaitingHeadProbe | 每台第一個跨邊界 callback 只收時間戳並丟棄，不進產品流程 |
-| AwaitingHeadProbe | 全台 probe 到齊且同板 spread ≤ 5ms | AwaitingFirstSet | 發布 `capture head guard ... aligned=True`，下一組才可進產品流程 |
+| AwaitingHeadProbe | 全台 probe 到齊且同板 spread ≤ 5ms | AwaitingOutputCommit | 發布 `capture head guard ... aligned=True` 並喚醒 Form；產品幀仍不得進入處理或存檔 |
+| AwaitingOutputCommit | GrabId、output owner、capture plan、停止條件皆就緒 | AwaitingFirstSet | 提交正式產品 gate，下一組才可進產品流程 |
 | AwaitingHeadProbe | probe 相位超限 | Rejected | 立即關產品 gate、完成 waiter=False、停止本輪，不得出現 firstFrame／CSV／存檔 |
 | AwaitingFirstSet | 全台首組產品幀到齊且相位通過 | Active | 完成 waiter=True；Time 從此刻起算 |
 | AwaitingFirstSet | 首組相位超限 | Rejected | 關產品 gate、停止本輪並標記 phase invalid |
@@ -351,6 +352,13 @@ Boundary invariants:
   cameras must then produce `capture head guard ... aligned=True` before any first accepted set.
 - `capture head guard ... aligned=False` must close the product gate and stop the capture without
   any `capture first-set ready`, `firstFrame`, CSV record, or persisted image for that grab.
+- Idle standby verification uses a 4.5 ms guard band before the 5.0 ms product-frame limit. A
+  standby sample above the guard band must invalidate readiness and resynchronize before the next
+  gate-open; it must not defer that decision to the first persisted frame set.
+- If the formal first set still crosses 5.0 ms after an accepted head probe, stop the capture,
+  drain all queued saves, delete that GrabId's `.acap`, and atomically remove only that GrabId's
+  CSV rows. The terminal evidence is `capture output aborted ... drained=True` with deletion
+  counts; a partial archive or CSV row after that line is a contract violation.
 - IO start is level-sensitive only while the controller is `Idle`. `Running` and
   `AwaitingStartLow` consume that HIGH, so a fixed-target or safety stop cannot reopen repeatedly
   until DI first returns LOW.
@@ -380,16 +388,17 @@ Tbg: acquisition idle prepare ready cams=P
 
 T1: acquisition start path=verified-standby cams=P
 T1: StartGrab...
+T1: capture head probe open cams=P warm=True path=verified-standby
+Tn: capture head frame dropped camN tick=T reason=cross-boundary × P
+Tn: capture head phase system=S cams=... periodMs=... periodMismatchMs=...
+    spreadTicks=D spreadMs=X limitMs=5.000 measurable=True aligned=True
+Tn: capture head guard path=verified-standby cams=... aligned=True
 T1: capture plan grab=...
 T1: IO grab request stopCondition=IoSignal|Time|Height stopOnLow=True|False
 T1: grab stop armed condition=IoSignal limit=io-low configured=10s grace=unused source=io grab=...
     | grab stop waiting condition=Time configured=Ns source=io grab=...
     | grab stop armed condition=height limit=Hpx source=io grab=...
 T1: capture gate open cams=P warm=True path=verified-standby
-Tn: capture head frame dropped camN tick=T reason=cross-boundary × P
-Tn: capture head phase system=S cams=... periodMs=... periodMismatchMs=...
-    spreadTicks=D spreadMs=X limitMs=5.000 measurable=True aligned=True
-Tn: capture head guard path=verified-standby cams=... aligned=True
 Tn: capture first-set phase system=S cams=... periodMs=... periodMismatchMs=...
     spreadTicks=D spreadMs=X limitMs=5.000 measurable=True aligned=True
 Tn: capture first-set ready path=verified-standby cams=... aligned=True
@@ -505,18 +514,24 @@ T1: ApplyMainDisplayMode → 同模式    ← 冪等：不得出現 create/teard
 T1: WF reset generation=G expected=1,2,... pendingDropped=N queuedDropped=N writerActive=B clearTile=True
 T1: viewRange refire reason=capture-start mode=WF|IC
     ← 清除上一輪 Curve 視野後，用主畫面既有幾何主動重發；不得等滑鼠或首幀才補
+T1: capture head probe open cams=P warm=True path=verified-standby|full-sync
+Tn: capture head frame dropped camN tick=T reason=cross-boundary × P
+Tn: capture head guard path=... cams=... aligned=True
+    ← 以上仍是探測階段；未通過不得建立 GrabId、capture output、plan、CSV 或 archive
 T1: capture output begin grab=… date=yyyyMMdd
 T1: capture plan grab=… root=… imageDir=… csv=… archive=….acap assets=… preview=1920x1080x3 scale=…
 T1: grab stop armed condition=IoSignal limit=io-low configured=Ns grace=unused source=io grab=…
     | grab stop waiting condition=Time configured=Ns source=io|manual grab=…
     | grab stop armed condition=height limit=Hpx source=io grab=…
     ← 本輪開始時依停止條件只建立一種 owner；Time 此時只等待，不得先啟動 timer
-T1: capture gate open cams=P warm=True   ← P=在線數；必晚於同步完成與 plan/limit，早於所有 firstFrame
+T1: capture gate open cams=P warm=True   ← P=在線數；正式提交，必晚於 head guard 與 plan/limit，早於所有 firstFrame
 Tn: capture first-set ready ... aligned=True
 Tn: grab stop armed condition=Time limit=Ns configured=Ns grace=0s source=io|manual
     start=first-set grab=…                  ← Time 真正起算點；前面的跨邊界丟幀不算入擷取時間
 Tn: WF band first generation=G seq=S cams=1,2,... expected=1,2,... ticks=A~B startRow=0 height=H reason=complete
     ← 第一列的 cams 必須等於 expected；缺一台即代表即時瀑布把同一組相機拆成兩列，DVT 直接 FAIL。
+    有明確 expected camera set 時，每台相機第一張已通過 capture gate 的影像各自定義為 seq=0；
+    後續才依該相機硬體 tick 相對第一張的週期差推進 seq，真正掉幀仍保留缺口。
 Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線」相機恰一行，順序不定
 （首幀齊後進入穩態 → 適用「穩態靜默通則」：無互動下不得再有顯示狀態**變更**行。
   狀態**快照**行〔rowChart/WF state/IC state/stats，見§狀態快照儀器〕＝儀器輸出，穩態每秒出現正常）
@@ -561,7 +576,14 @@ Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線�
  │      │  └ RefireViewRange@WaterfallView.cs｜ImageDisplayView.cs → ApplyLiveViewRange
  │      └ per-cam SetUserGrabIntent(true)@AniloxCamera.cs
  │         └ SetUserGrabIntent@MilCamera.cs（同步 M_START 已完成；此處只開產品意圖）
- ├（啟動成功）NextGrabId@InspectionLogService.cs → _currentGrabId
+ ├ OpenCaptureGate@LiveCameraManager.cs
+ │  ├ 建立 AwaitingHeadProbe；此時只准探針 callback，不准產品幀
+ │  ├ IsCaptureFrameAccepted@LiveCameraManager.CaptureBoundary.cs
+ │  │  → 每台第一 callback 收 tick 後丟棄
+ │  │  → ValidateHeadBoundaryProbeSet：同板 spread≤5ms 才轉 AwaitingOutputCommit；失敗立即關 gate
+ │  └ WaitForCaptureHeadProbeReadyAsync
+ │     → 未通過直接 StopGrab；不得先產生 GrabId、plan、CSV、archive 或 OutputHealth 存檔失敗
+ ├（head probe 通過）NextGrabId@InspectionLogService.cs → _currentGrabId
  │  ├ BeginCaptureOutput@LiveCameraManager.cs → 每台 CaptureGrabId/CaptureDate 快照
  │  ├ capture plan 行（C1）
  │  └ Arm@CaptureStopCoordinator.cs
@@ -569,12 +591,9 @@ Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線�
  │     ├（時間）WaitingForFirstSet，只記 `grab stop waiting`，尚不啟動 timer
  │     └（高度）ArmedHeight，等 OnCaptureCommonRowsCompleted
  │        ← 停止條件與數值在本輪開始時拍快照；PropertyGrid 中途改值從下一輪生效
- ├ OpenCaptureGate@LiveCameraManager.cs
- │  ├ _captureGateOpen=true                         ← 單一全域寫入點；資料 owner 已準備後，7 台 callback 才一起取得資格
- │  ├ IsCaptureFrameAccepted@LiveCameraManager.CaptureBoundary.cs
- │  │  → AwaitingHeadProbe：每台第一 callback 收 tick 後丟棄
- │  │  → ValidateHeadBoundaryProbeSet：同板 spread≤5ms 才轉 AwaitingFirstSet；失敗立即關 gate
- │  │  → 全部在線相機首組產品幀到齊且相位驗證通過才轉 Active
+ ├ CommitCaptureOutput@LiveCameraManager.CaptureBoundary.cs
+ │  ├ AwaitingOutputCommit → AwaitingFirstSet，發布正式 `capture gate open`
+ │  ├ 全部在線相機首組產品幀到齊且相位驗證通過才轉 Active
  │  └ WaitForCaptureFirstSetReadyAsync@LiveCameraManager.CaptureBoundary.cs
  │     → IO／Time／Height 三種停止條件都等待同一個首組結果；失敗一律取消本輪
  │     →（僅時間）ActivateTimeAfterFirstSet@CaptureStopCoordinator.cs
@@ -599,7 +618,14 @@ ProcessingFunction@MilCamera.cs（MdigProcess hook，static）
     │      （佈局=MergeLayout.Compute 唯一來源）→ KickWriter → Task.Run WriteBand（三層背景 memcpy，不卡 UI）
     │      ＋ PushFrame@ThumbStrip.cs（縮圖顯示目前選定層）
     ├（hook 返回 MilCamera 後）CopyDisplayToMergeTarget@MilCamera.cs   ← 合圖貼圖在 grab hook（display buffer 更新後）
-    └ TrySaveCapture@AniloxCamera.cs（→ CameraFrameSaver 背景存檔 → C1/C2）
+    └ TrySaveCapture@AniloxCamera.cs
+       → CameraFrameSaver.TryQueueCapture
+       → CaptureSaveDispatcher（每台相機固定一個 FIFO worker）
+       → CameraFrameSaver.SaveCapture → C1/C2
+       → camera dispose 時排空 queue、關閉 worker、釋放該 worker 的 ThreadStatic JPEG 資源
+       ← 禁止每幀 Task.Run；否則 ThreadPool 擴張會使 Event／Thread handle 在長時間 Grab 下持續增長
+       ← resource-monitor 的 RAM／CPU 探針每次取得 Process 都必須當次 Dispose；
+          禁止把 Process handle 留給 GC，否則反覆 Grab 會呈現階梯式 Event handle 成長
 （顯示重繪，UI 執行緒 T1）
 RefreshMain@ImageDisplayView.cs（33ms _timer）
  ├ UpdateReverseThumbSync@ImageDisplayView.cs（快拖補刷）
@@ -977,6 +1003,9 @@ btnLiveGetBackground_Click@AniloxRollForm.Background.cs      intent 行 ui:【�
  │   → ToggleGrab@LiveCameraManager.cs ＋ UpdateGrabButton(true)   ← 借用現有 grab（啟停包夾）
  ├ CaptureAndActivateAsync@BackgroundCaptureCoordinator.cs
  │   ├ 產生 version=`yyyyMMdd-HHmmssfff`
+ │   ├ WaitForCaptureHeadProbeReadyAsync@LiveCameraManager.CaptureBoundary.cs
+ │   ├ CommitCaptureOutput@LiveCameraManager.CaptureBoundary.cs
+ │   │  ← 只開放探針後的新幀；SetCaptureSuppressed 仍禁止 GrabId/CSV/圖片輸出
  │   ├ WaitForCaptureFirstSetReadyAsync@LiveCameraManager.CaptureBoundary.cs
  │   │   ← 全部在線相機首組完整幀到齊且相位通過後，背景採樣秒數才開始計算
  │   ├ 採集迴圈（await Task.Delay(100) × BackgroundSampleSeconds，UI 執行緒非阻塞、按鈕倒數）
@@ -1062,6 +1091,9 @@ background bind camN mode=standard source=none status=skipped reason=offline
 取得背景非產品採樣：
 background capture ready=True camReady=True lightReady=True grabbing=False
 background capture begin output=disabled
+background capture waiting head-probe timeoutMs=N
+capture head guard ... aligned=True
+capture gate open cams=N ...
 background capture waiting first-set timeoutMs=N
 capture first-set ready ... aligned=True
 background capture sampling start duration=Ns
@@ -1145,9 +1177,12 @@ IoGrabController events
   不得擁有 GrabId、相機準備、停止條件、BUSY／MURA 等產品政策。
 - 耐久測試不能只看綠燈；`IO poll state` 的 attempts／successes／snapshots 必須持續增加且相等，
   才能證明背景 polling 與 UI snapshot 鏈仍在運作。
-- Modbus 穩態讀寫保留 `Task` API，但 `IcpDasModbusTcpClient.SendAndReceive` 必須在 worker task
-  使用同步 `Socket.Send/Receive` 與 socket timeout；禁止回到每次 poll 建立
+- Modbus 穩態讀寫保留 `Task` API，但 `IcpDasModbusTcpClient.SendAndReceive` 必須共用單一長駐
+  blocking-I/O worker，並在 worker 內使用同步 `Socket.Send/Receive` 與 socket timeout；禁止每次 poll
+  建立 `Task.Run`，也禁止回到
   `NetworkStream.ReadAsync/WriteAsync`，否則 .NET Framework 會隨輪詢累積 Event／Thread handle。
+- 傳輸生命週期分兩層：握手／輪詢失敗走 `Disconnect`，只關 socket 並允許同一 client 重連；
+  controller 最終關閉才走 `Dispose`，同時收掉長駐 worker。
 - 光源定期健康探測由 `LightConnectionCoordinator` 的單一 `LightProbe` worker 串行執行；
   不得每 2 秒新建 ThreadPool `Task`，否則大型 MIL 程序長時間未 GC 時會累積 Event handle。
 - Form 只保留 IO 擷取 request generation 與 transition gate；controller lifecycle 欄位不得在 Form
@@ -1200,7 +1235,7 @@ TelemetryTimer_Tick
   TCP timeout 必須包含在週期內，不得 timeout 後再重複等待完整週期。
 - **IO 恢復連線的定義＝TCP + 安全交握全過**：`ReconnectTick → ConnectAsync → TryAcceptConnectedModule`
   必須完成 `EnterIdle`（DO1=0 → DO2=0 → DO0=1，ALIVE 最後發布）及一次合法 `ReadDiStatuses`，之後才可
-  `OnConnectionChanged(true)`；任一步失敗須 Dispose 並維持 Disconnected/CommLost，禁止假綠。
+  `OnConnectionChanged(true)`；任一步失敗須 Disconnect 並維持 Disconnected/CommLost，禁止假綠。
 - **連線狀態 SSoT**：業務層一律讀 `IoGrabController.IsConnected`（accepted gate）；TCP 已接上但交握未過時，
   `NotifyGrabStarted/Stopped` 與 `NotifyMuraDetected/ClearMura` 必須靜默拒絕，不得用 `_plc.IsConnected` 繞過。
 - **逾時收口**：`SendAndReceive` 以 socket `SendTimeout/ReceiveTimeout` 將
@@ -1486,7 +1521,8 @@ Tn: capture layout final grab=… ops=… start=… speed=N head=H tail=T path=�
 **code-flow（曲線統計值寫入）**
 ```
 TrySaveCapture@AniloxCamera.cs
- → CaptureContext.MaxC/MeanR/MaxR → SaveCapture@CameraFrameSaver.cs
+ → CaptureContext.MaxC/MeanR/MaxR → CameraFrameSaver.TryQueueCapture
+   → CaptureSaveDispatcher（per-camera 固定 FIFO worker）→ SaveCapture@CameraFrameSaver.cs
    → ComputeCurveMeanNormalized（sum(MaxC)/length/255）
    ＋ ComputeCurvePeakNormalized（Row peak/255）
    → OnInspectionResult(grabId,camId,file,meanPeak,maxPeak,maxCMean,meanRPeak,maxRPeak)
@@ -2379,6 +2415,9 @@ Tn: LC colRange source=view|data target=L~R axis=A~B/view=V1~V2 plot=P1~P2
 - Runner 情境 `monitor-column-range-stability` 使用 IoSimulator 進行一輪 Grab，在主畫面
   執行真實滑鼠滾輪、等待至少一輪 Curve 資料刷新，再交替修改正規值與曲線顯示模式；`verify-live-column-range` 與
   `check_all_flows.py` 的 `LIVE/F2.column-range-stability` 共同判定。
+- `LIVE/F2.column-range-stability` 只判讀 `capture gate open` 到 `StopGrab` 之間的
+  `LC mainRange/colRange`。未 Grab 時，初始化、回顧或報表調參可能刷新隱藏的監控圖表；
+  這些不是使用者可見的監控穩定性證據，必須回報 `NOT COVERED`，不可誤判為失敗。
 
 ### S7 即時機台布局（OPS／Start）
 ```

@@ -129,6 +129,7 @@ namespace AniloxRoll.Monitor.Forms
         private InspectionLogService _inspectionLogService;
         private string _currentGrabId;
         private DateTime _currentGrabCaptureDate;
+        private bool _captureStartCommitted;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CaptureLayoutSnapshot>
             _captureLayouts =
                 new System.Collections.Concurrent.ConcurrentDictionary<string, CaptureLayoutSnapshot>(

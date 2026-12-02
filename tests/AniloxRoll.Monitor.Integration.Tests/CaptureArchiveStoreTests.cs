@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using AniloxRoll.Monitor.Core.Camera;
 using AniloxRoll.Monitor.Core.Services;
 using AniloxRoll.Monitor.UI.Widgets;
@@ -56,6 +59,33 @@ namespace AniloxRoll.Monitor.Integration.Tests
         }
 
         [Test]
+        public void DeleteArchive_RemovesOnlyRequestedArchiveAndInvalidatesIndex()
+        {
+            string first = Path.Combine(_root, "260821-031801.acap");
+            string second = Path.Combine(_root, "260821-031802.acap");
+            var assets = new List<CaptureArchiveAsset>
+            {
+                new CaptureArchiveAsset
+                {
+                    Kind = CaptureAssetKind.RawJpeg,
+                    Data = new byte[] { 1, 2, 3 }
+                }
+            };
+            CaptureArchiveStore.AppendFrame(
+                first, "260821-031801", "20260821_031802.000-1", 1, 123, assets);
+            CaptureArchiveStore.AppendFrame(
+                second, "260821-031802", "20260821_031803.000-1", 1, 456, assets);
+            Assert.That(CaptureArchiveStore.ListAllVirtualRawPaths(first), Has.Count.EqualTo(1));
+
+            Assert.That(CaptureArchiveStore.DeleteArchive(first), Is.True);
+
+            Assert.That(File.Exists(first), Is.False);
+            Assert.That(CaptureArchiveStore.ListAllVirtualRawPaths(first), Is.Empty);
+            Assert.That(File.Exists(second), Is.True);
+            Assert.That(CaptureArchiveStore.DeleteArchive(first), Is.False);
+        }
+
+        [Test]
         public void CameraFrameSaver_WritesOneArchiveWithAllAssetsAndNoLooseFiles()
         {
             const string grabId = "260724-120000";
@@ -97,6 +127,7 @@ namespace AniloxRoll.Monitor.Integration.Tests
                 OnResult = (id, cameraId, name, meanPeak, maxPeak, maxCMean, meanRPeak, maxRPeak) =>
                     resultGrabId = id
             });
+            saver.Dispose();
 
             string archive = Path.Combine(_root, grabId + CaptureArchiveStore.Extension);
             string rawPath = CaptureArchiveStore.CreateVirtualRawPath(archive, baseName);
@@ -147,6 +178,44 @@ namespace AniloxRoll.Monitor.Integration.Tests
                 Directory.GetFiles(_root, "*", SearchOption.AllDirectories),
                 Is.EqualTo(new[] { archive }));
             Assert.That(File.Exists(Path.Combine(_root, CameraFrameSaver.TickSidecarName)), Is.False);
+        }
+
+        [Test]
+        public void CaptureSaveDispatcher_ReusesOneWorkerAndDrainsOnDispose()
+        {
+            const int workCount = 200;
+            var threadIds = new ConcurrentBag<int>();
+            int completed = 0;
+            int releaseThreadId = 0;
+
+            using (var done = new ManualResetEventSlim(false))
+            {
+                var dispatcher = new CaptureSaveDispatcher(
+                    "Capture.Save.Test",
+                    () => releaseThreadId = Environment.CurrentManagedThreadId);
+                try
+                {
+                    for (int i = 0; i < workCount; i++)
+                    {
+                        Assert.That(dispatcher.TryEnqueue(() =>
+                        {
+                            threadIds.Add(Environment.CurrentManagedThreadId);
+                            if (Interlocked.Increment(ref completed) == workCount)
+                                done.Set();
+                        }), Is.True);
+                    }
+
+                    Assert.That(done.Wait(TimeSpan.FromSeconds(5)), Is.True);
+                }
+                finally
+                {
+                    dispatcher.Dispose();
+                }
+            }
+
+            Assert.That(completed, Is.EqualTo(workCount));
+            Assert.That(threadIds.Distinct().Count(), Is.EqualTo(1));
+            Assert.That(releaseThreadId, Is.EqualTo(threadIds.First()));
         }
 
         [Test]

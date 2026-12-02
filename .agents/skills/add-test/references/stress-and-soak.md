@@ -51,12 +51,17 @@ Resource sampling is owned by the external runner. Do not add periodic
 `Process.GetCurrentProcess().Threads` enumeration or resource probes inside the product process:
 the observer must not create handles or alter the resource trend being judged. Target-process GC
 generation counts are diagnostic-only and are not required by the soak acceptance gate. After
+Product-side diagnostic logs that read their own `Process` metrics must dispose each
+`Process.GetCurrentProcess()` result in the same call; finalizer-based cleanup creates a false
+stair-step Event-handle leak during repeated capture. After
 the first five minutes, the default resource guards are: handle growth <= 200, GDI/USER growth
 <= 100 each, thread growth <= 25, and zero non-responsive samples. Private Bytes is judged by the
 median 30-second interval rate and, after a large heap-expansion step, by the rate from that new
 baseline. This distinguishes sustained growth from Server GC reserving a larger heap once while
-managed memory drops. Sustained growth above 256 MB/hour fails once movement reaches 64 MB; an
-absolute 4 GB increase is always an emergency failure. The report keeps the total first-to-last
+managed memory drops. Sustained growth above 256 MB/hour fails once movement reaches 64 MB; cyclic
+capture workloads require at least one hour before their retained trough rate can fail because the
+30-second observer aliases with the capture period. An absolute 4 GB increase is always an
+emergency failure. The report keeps the total first-to-last
 rate as context but does not use that single slope as the verdict. Handle growth above 200/hour
 fails once movement reaches 50. These are leak guardrails, not hardware lifetime estimates.
 
@@ -110,7 +115,9 @@ Never point this test at production captures.
 - IO Bridge polling has a dedicated kernel-resource regression:
   `IoBridgeReconnectStressTests.SustainedPolling_ReusesKernelResources` performs 1,000
   serialized Modbus polls after warm-up and permits at most 10 additional process handles.
-  This guards against reintroducing per-poll `NetworkStream` overlapped Event allocation.
+  This guards against reintroducing per-poll `Task.Run` workers or `NetworkStream` overlapped
+  Event allocation. The bridge reuses one blocking-I/O worker across transport reconnects and
+  disposes that worker only when the controller lifecycle ends.
 - Every user intent must retain its DVT owner; no forbidden flow, orphan, incomplete begin/done, or stale-token winner.
 - A failure-injection case passes only if the state transition, operator indication, data integrity, and recovery path all agree.
 - Save the tested commit, runtime settings, duration, hardware layout, and relevant logs with the result.

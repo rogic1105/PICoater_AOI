@@ -197,7 +197,7 @@ namespace AniloxRoll.Monitor.Core.Camera
         }
 
         // ==================== Resource Monitor ====================
-        private readonly CameraFrameSaver _frameSaver = new CameraFrameSaver();
+        private readonly CameraFrameSaver _frameSaver;
 
         /// <summary>最近一幀 GPU ProcessPipeline 耗時（ms）。</summary>
         public long LastGpuTimeMs { get; private set; }
@@ -248,6 +248,7 @@ namespace AniloxRoll.Monitor.Core.Camera
         {
             CameraId = id;
             EnableImageProcessing = enableImageProcessing;
+            _frameSaver = new CameraFrameSaver();
 
             _mil = new MilCamera(systemId, id, devNum, dcfPath, panelHandle);
 
@@ -1028,21 +1029,30 @@ namespace AniloxRoll.Monitor.Core.Camera
 
                     var saver = _frameSaver;
                     IncrementPendingCaptureSave(grabId);
-                    Task.Run(() =>
+                    bool queued = saver.TryQueueCapture(ctx, failure =>
                     {
-                        try { saver.SaveCapture(ctx); }
-                        catch (Exception ex)
+                        try
                         {
-                            string error = ex.GetType().Name + ": " + ex.Message;
-                            System.Diagnostics.Trace.WriteLine(
-                                $"[CAM{camId}] TrySaveCapture(bg) failed: {error}");
-                            OnCaptureSaveFailed?.Invoke(camId, error);
+                            if (failure != null)
+                            {
+                                string error = failure.GetType().Name + ": " + failure.Message;
+                                System.Diagnostics.Trace.WriteLine(
+                                    $"[CAM{camId}] TrySaveCapture(bg) failed: {error}");
+                                OnCaptureSaveFailed?.Invoke(camId, error);
+                            }
                         }
                         finally
                         {
                             DecrementPendingCaptureSave(grabId);
                         }
                     });
+                    if (!queued)
+                    {
+                        DecrementPendingCaptureSave(grabId);
+                        OnCaptureSaveFailed?.Invoke(
+                            camId,
+                            "Capture save worker is shutting down.");
+                    }
                 }
                 else
                 {
@@ -1191,6 +1201,7 @@ namespace AniloxRoll.Monitor.Core.Camera
 
             // MIL 資源（digitizer/display/buffers/hook/GCHandle）全由 _mil 釋放
             _mil?.Dispose();
+            _frameSaver.Dispose();
 
             // 檢測記憶體（非 MIL）
             ClearPrecomputedColumnMean();

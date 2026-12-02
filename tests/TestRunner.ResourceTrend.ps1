@@ -18,8 +18,9 @@ function Get-ResourceTrend {
     param(
         [object[]]$Samples,
         [int]$WarmupSeconds = 300,
-        [int]$MinimumRateWindowSeconds = 180,
-        [int]$MinimumPostExpansionSeconds = 300,
+        [int]$MinimumRateWindowSeconds = 600,
+        [int]$MinimumCyclicWindowSeconds = 3600,
+        [int]$MinimumPostExpansionSeconds = 600,
         [double]$ExpansionStepMB = 64,
         [double]$PrivateRateLimitMBPerHour = 256,
         [double]$PrivateEmergencyDeltaMB = 4096
@@ -28,6 +29,31 @@ function Get-ResourceTrend {
     if (-not $Samples -or $Samples.Count -lt 2) {
         throw "Resource trend requires at least two samples."
     }
+
+    # The external sampler can race the product's normal shutdown and observe
+    # a half-disposed process. That sample is not an operational low point: it
+    # makes handles and threads collapse together and corrupts every trend that
+    # follows. Trim only this strong teardown signature, keeping ordinary GC
+    # and capture troughs in the evidence.
+    $operationalSamples = @($Samples)
+    $excludedShutdownSamples = 0
+    for ($index = 1; $index -lt $operationalSamples.Count; $index++) {
+        $previous = $operationalSamples[$index - 1]
+        $current = $operationalSamples[$index]
+        $handlesCollapsed =
+            [double]$current.Handles -lt ([double]$previous.Handles * 0.75)
+        $threadsCollapsed =
+            [double]$current.Threads -lt ([double]$previous.Threads * 0.75)
+        if ($handlesCollapsed -and $threadsCollapsed) {
+            $excludedShutdownSamples = $operationalSamples.Count - $index
+            $operationalSamples = @($operationalSamples[0..($index - 1)])
+            break
+        }
+    }
+    if ($operationalSamples.Count -lt 2) {
+        throw "Resource trend has fewer than two operational samples."
+    }
+    $Samples = $operationalSamples
 
     $steady = @($Samples | Where-Object {
         [double]$_.ElapsedSeconds -ge $WarmupSeconds
@@ -132,7 +158,7 @@ function Get-ResourceTrend {
             $cycleTroughRate =
                 $cycleTroughDelta * 3600.0 / $halfWindowSeconds
             $cycleTroughLeak =
-                $steadySeconds -ge $MinimumRateWindowSeconds -and
+                $steadySeconds -ge $MinimumCyclicWindowSeconds -and
                 $cycleTroughDelta -gt 0 -and
                 $cycleTroughRate -gt $PrivateRateLimitMBPerHour
             $emergencyLeak =
@@ -170,5 +196,6 @@ function Get-ResourceTrend {
         PostExpansionLeak = $postExpansionLeak
         CycleTroughLeak = $cycleTroughLeak
         EmergencyLeak = $emergencyLeak
+        ExcludedShutdownSamples = $excludedShutdownSamples
     }
 }

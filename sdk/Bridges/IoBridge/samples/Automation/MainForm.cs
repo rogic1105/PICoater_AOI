@@ -197,7 +197,7 @@ namespace IoBridge.Automation
             btnConnect.Text = "CONNECT";
             txtIP.Enabled = true;
             SetButtonState(btnDisconnect, false, Col_Disconnect);
-            _plc.Dispose();
+            _plc.Disconnect();
             UpdateSystemStatusLabel("Closed");
         }
 
@@ -212,7 +212,7 @@ namespace IoBridge.Automation
                 UpdateSystemStatusLabel("Closed");
 
             IoLogger.Info("Disconnected by user.");
-            _plc.Dispose();
+            _plc.Disconnect();
             ResetUI();
             SetButtonState(btnConnect, true, Col_Connect);
             SetButtonState(btnDisconnect, false, Col_Disconnect);

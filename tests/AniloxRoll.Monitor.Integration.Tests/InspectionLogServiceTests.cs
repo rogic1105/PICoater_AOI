@@ -89,6 +89,36 @@ namespace AniloxRoll.Monitor.Tests
         }
 
         [Test]
+        public void RemoveGrabRecords_RemovesRejectedGrabAndPreservesSameDayData()
+        {
+            var svc = new InspectionLogService(() => _tempRoot);
+            var ts = new DateTime(2026, 8, 21, 3, 18, 1);
+            var config = new CsvConfigSnapshot(
+                new double[7], new double[7], null, null, null,
+                1.0f, 1.0f, 0.5f, 0.8f, 0.5f, 0.8f, 0.0, 0.0, ts);
+            const string rejected = "260821-031801";
+            const string accepted = "260821-031802";
+            svc.AppendRecord(
+                rejected, "20260821_031802.000-1",
+                0.1f, 0.2f, 0.5f, 0.8f,
+                3000, 3000.0, 50.0, config, ts);
+            svc.AppendRecord(
+                accepted, "20260821_031803.000-1",
+                0.1f, 0.2f, 0.5f, 0.8f,
+                3000, 3000.0, 50.0, config, ts);
+
+            int removed = svc.RemoveGrabRecords(rejected, ts);
+
+            string csvPath = CaptureStoragePaths.DailyCsv(_tempRoot, ts);
+            string text = File.ReadAllText(csvPath);
+            Assert.That(removed, Is.EqualTo(1));
+            Assert.That(text, Does.Not.Contain(rejected));
+            Assert.That(text, Does.Contain(accepted));
+            Assert.That(text, Does.Contain("#CFG,"));
+            Assert.That(text, Does.Contain("Id,FileName,"));
+        }
+
+        [Test]
         public void AppendRecord_CsvPathCannotBeCreated_RaisesWriteFailed()
         {
             string blockedRoot = Path.Combine(_tempRoot, "blocked");

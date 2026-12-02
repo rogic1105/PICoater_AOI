@@ -344,6 +344,25 @@ namespace AniloxRoll.Monitor.Core.Services
             return written;
         }
 
+        /// <summary>
+        /// Deletes an archive only after its caller has drained all append operations. The
+        /// per-path lock keeps the delete serialized with any final writer that is leaving.
+        /// </summary>
+        public static bool DeleteArchive(string archivePath)
+        {
+            if (string.IsNullOrWhiteSpace(archivePath)) return false;
+
+            string fullPath = Path.GetFullPath(archivePath);
+            object pathLock = GetPathLock(fullPath);
+            lock (pathLock)
+            {
+                bool existed = File.Exists(fullPath);
+                if (existed) File.Delete(fullPath);
+                InvalidateIndex(fullPath);
+                return existed;
+            }
+        }
+
         internal static long ReplaceArchive(
             string archivePath,
             string grabId,

@@ -768,21 +768,15 @@ namespace AniloxRoll.DvtRunner
                             bounds.Height <= 0)
                             continue;
 
-                        object selectionPattern;
-                        if (option.TryGetCurrentPattern(
-                            SelectionItemPattern.Pattern,
-                            out selectionPattern))
-                        {
-                            ((SelectionItemPattern)selectionPattern).Select();
-                            NativeMethods.PressKey(
-                                (byte)NativeMethods.VkReturn);
-                        }
-                        else
-                        {
-                            NativeMethods.ClickScreenPoint(
-                                (int)Math.Round(bounds.Left + bounds.Width / 2.0),
-                                (int)Math.Round(bounds.Top + bounds.Height / 2.0));
-                        }
+                        // WinForms PropertyGrid runs its standard-value list in
+                        // a modal loop. SelectionItemPattern.Select can block
+                        // the runner until that loop closes, so the following
+                        // Enter and timeout never execute. A physical click is
+                        // asynchronous across processes and both selects and
+                        // closes the exact visible item.
+                        NativeMethods.ClickScreenPoint(
+                            (int)Math.Round(bounds.Left + bounds.Width / 2.0),
+                            (int)Math.Round(bounds.Top + bounds.Height / 2.0));
                         await Task.Delay(250, cancellationToken);
                         return true;
                     }

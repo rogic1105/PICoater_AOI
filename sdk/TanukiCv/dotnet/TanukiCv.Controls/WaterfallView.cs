@@ -102,6 +102,7 @@ namespace TanukiCv.Controls
         private readonly long[] _perCamLastTick;     // 各相機上一幀 tick（估週期 + 偵掉幀）
         private readonly long[] _perCamLastWall;     // 各相機上一幀 wall-clock（估週期 wall）
         private readonly long[] _perCamSeq;          // 各相機目前 seq（watermark；初值 -1=尚無幀）
+        private readonly long[] _perCamOriginTick;   // 明確擷取輪中，各相機第一張已准入幀都定義為 seq 0
         private long _periodTicks;                    // 線上估計幀週期（運行最小 tick delta）
         private long _periodWallMs;                   // 線上估計幀週期（運行最小 wall delta，算 stale）
         private long _expectedPeriodTicks;             // Seeded hardware period for first-band grouping after Reset.
@@ -188,6 +189,7 @@ namespace TanukiCv.Controls
             _perCamLastTick = new long[_camCount];
             _perCamLastWall = new long[_camCount];
             _perCamSeq = new long[_camCount];
+            _perCamOriginTick = new long[_camCount];
             _cameraWidths = new int[_camCount];
             _historyCameraWidths = new int[_camCount];
             _cameraLayerChunks = CreateCameraLayerChunks();
@@ -490,7 +492,13 @@ namespace TanukiCv.Controls
                             _expectedCams.Add(cameraId);
                 }
                 expectedCameras = FormatCameraIds(_expectedCams);
-                for (int i = 0; i < _camCount; i++) { _perCamLastTick[i] = 0; _perCamLastWall[i] = 0; _perCamSeq[i] = -1; }
+                for (int i = 0; i < _camCount; i++)
+                {
+                    _perCamLastTick[i] = 0;
+                    _perCamLastWall[i] = 0;
+                    _perCamSeq[i] = -1;
+                    _perCamOriginTick[i] = 0;
+                }
                 _periodTicks = _expectedPeriodTicks;
                 _periodWallMs = _expectedPeriodWallMs;
                 _originTick = 0;
@@ -594,9 +602,25 @@ namespace TanukiCv.Controls
         private void PlaceFrame(int camId, Frame f)
         {
             int ci = camId - 1;
-            long seq = f.Tick > 0 && _periodTicks > 0
-                ? (long)Math.Round((double)(f.Tick - _originTick) / _periodTicks)
-                : (_perCamSeq[ci] < 0 ? 0 : _perCamSeq[ci] + 1); // tick 無效時退回序號 +1
+            long seq;
+            if (f.Tick > 0 && _periodTicks > 0)
+            {
+                if (_expectedCams.Count > 0)
+                {
+                    if (_perCamOriginTick[ci] == 0)
+                        _perCamOriginTick[ci] = f.Tick;
+                    seq = (long)Math.Round(
+                        (double)(f.Tick - _perCamOriginTick[ci]) / _periodTicks);
+                }
+                else
+                {
+                    seq = (long)Math.Round((double)(f.Tick - _originTick) / _periodTicks);
+                }
+            }
+            else
+            {
+                seq = _perCamSeq[ci] < 0 ? 0 : _perCamSeq[ci] + 1;
+            }
             if (seq > _perCamSeq[ci]) _perCamSeq[ci] = seq;
             long now = _clock.ElapsedMilliseconds;
             if (!_pending.TryGetValue(seq, out var slot))
@@ -640,7 +664,9 @@ namespace TanukiCv.Controls
                     // 沒有提供集合的通用 SDK 呼叫者才沿用 seen + join grace 的推測模式。
                     bool hasExpectedSet = _expectedCams.Count > 0;
                     bool complete = hasExpectedSet
-                        ? AllExpectedInOrPast(s.Seq)
+                        ? (_logFirstBandAfterReset
+                            ? AllExpectedInSlot(s)
+                            : AllExpectedInOrPast(s.Seq))
                         : _seenCams.Count > 0 && AllSeenInOrPast(s.Seq)
                           && (stable || (nowMs - s.FirstWallMs) >= JoinGraceMs);
                     bool isStale = (nowMs - s.FirstWallMs) >= stale;
@@ -668,6 +694,16 @@ namespace TanukiCv.Controls
         private bool AllExpectedInOrPast(long seq)
         {
             return AllCamerasInOrPast(_expectedCams, seq);
+        }
+
+        private bool AllExpectedInSlot(Slot slot)
+        {
+            foreach (int cameraId in _expectedCams)
+            {
+                if (!slot.Frames.ContainsKey(cameraId))
+                    return false;
+            }
+            return true;
         }
 
         private bool AllCamerasInOrPast(IEnumerable<int> cameras, long seq)

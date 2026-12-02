@@ -59,6 +59,21 @@ namespace AniloxRoll.Monitor.UI.Coordinators
         {
             int timeoutMs = _cameraManager.GetCaptureFirstSetTimeoutMs();
             FlowTrace.Log(
+                $"background capture waiting head-probe timeoutMs={timeoutMs}");
+            bool headReady = await _cameraManager.WaitForCaptureHeadProbeReadyAsync(
+                timeoutMs);
+            if (!headReady)
+            {
+                throw new IOException(
+                    $"背景取得等待相機邊界探針逾時({timeoutMs}ms)");
+            }
+
+            // Background capture suppresses product persistence, but its clean frames still use
+            // the same post-probe admission boundary as a normal capture.
+            if (!_cameraManager.CommitCaptureOutput())
+                throw new IOException("背景取得無法開放探針後的新影像");
+
+            FlowTrace.Log(
                 $"background capture waiting first-set timeoutMs={timeoutMs}");
             bool ready = await _cameraManager.WaitForCaptureFirstSetReadyAsync(
                 timeoutMs);

@@ -48,6 +48,9 @@ namespace AniloxRoll.Monitor.UI.Managers
 
         private const int CaptureSynchronizationMaxAttempts = 3;
         private const double CapturePhaseToleranceMs = 5.0;
+        // Standby must leave room for the next frame-set measurement. Without a guard band,
+        // a 4.999 ms idle sample can cross the 5 ms capture limit one frame later.
+        private const double CaptureStandbyPhaseToleranceMs = 4.5;
 
         private sealed class CapturePhaseSample
         {
@@ -530,9 +533,8 @@ namespace AniloxRoll.Monitor.UI.Managers
         }
 
         /// <summary>
-        /// Opens the single product-frame acceptance boundary after the form has created the new
-        /// grab id, capture plan, and duration guard. Hot standby can deliver a callback
-        /// immediately, so those data owners must be ready first.
+        /// Opens the boundary probe. Product frames remain blocked until the form commits the
+        /// capture output after the discarded head probes prove phase alignment.
         /// </summary>
         public bool OpenCaptureGate()
         {
@@ -547,7 +549,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                 return false;
             _captureGateOpen = true;
             FlowTrace.Log(
-                $"capture gate open cams={targets.Length} warm={AreCamerasHwReady} " +
+                $"capture head probe open cams={targets.Length} warm={AreCamerasHwReady} " +
                 $"path={_captureStartPath}");
             return true;
         }

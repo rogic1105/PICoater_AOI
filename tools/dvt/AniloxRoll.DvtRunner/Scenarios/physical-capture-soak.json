@@ -134,12 +134,12 @@
       "TimeoutSeconds": 15
     },
     {
-      "Id": "enable-io",
+      "Id": "disable-io-before-simulator",
       "Contract": "H1",
-      "Title": "啟用 IO 控制",
+      "Title": "先停用 IO 控制以建立重跑邊界",
       "Action": "set-property",
       "Target": "啟用 IO",
-      "Value": "是",
+      "Value": "否",
       "TimeoutSeconds": 15
     },
     {
@@ -150,6 +150,15 @@
       "Target": "bin\\x64\\Release\\tools\\io\\IoBridge.IoSimulator.exe",
       "Value": "--auto --port 502 --cycles {cycles:14000} --initial-delay-ms 20000 --high-ms 10000 --low-ms 4000 --exit-delay-ms 5000 --result-file D:\\Anilox\\Logs\\io-simulator-capture-soak.txt",
       "TimeoutSeconds": 10
+    },
+    {
+      "Id": "enable-io-after-simulator",
+      "Contract": "H1",
+      "Title": "啟用 IO 控制並建立新的 controller generation",
+      "Action": "set-property",
+      "Target": "啟用 IO",
+      "Value": "是",
+      "TimeoutSeconds": 15
     },
     {
       "Id": "local-controller",

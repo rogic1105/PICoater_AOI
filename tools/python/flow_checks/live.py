@@ -57,8 +57,28 @@ class LiveFlowValidator:
         view_data_mismatches = []
         sample_count = 0
         paired_data_count = 0
+        capture_active = False
 
         for line in session.lines:
+            if line.message.startswith("capture gate open "):
+                capture_active = True
+                current_main = None
+                latest_view_by_target.clear()
+                continue
+            if line.message == "StopGrab":
+                capture_active = False
+                current_main = None
+                latest_view_by_target.clear()
+                continue
+            if line.message == "capture charts reset reason=start-grab":
+                # MSChart freezes its plot geometry on the first paint of each
+                # capture generation.  A view sample from the previous
+                # generation is therefore not a valid pairing baseline even
+                # when the logical target range is unchanged.
+                latest_view_by_target.clear()
+                continue
+            if not capture_active:
+                continue
             main_match = main_pattern.match(line.message)
             if main_match:
                 current_main = (
@@ -297,6 +317,10 @@ class LiveFlowValidator:
         guard_product_output = False
         sample_seconds = None
         sample_completed = False
+        head_wait = False
+        head_ready = False
+        gate_open = False
+        first_set_ready = False
         begins = 0
         ends = 0
         failures = []
@@ -311,20 +335,41 @@ class LiveFlowValidator:
                 guard_product_output = True
                 sample_seconds = None
                 sample_completed = False
+                head_wait = False
+                head_ready = False
+                gate_open = False
+                first_set_ready = False
                 continue
 
             if message.startswith("background capture end output=disabled result="):
                 ends += 1
                 if not active:
                     failures.append(f"{line.timestamp} background capture end without begin")
-                if message.endswith("result=ok") and (
-                    sample_seconds is None or not sample_completed
-                ):
-                    failures.append(
-                        f"{line.timestamp} successful background capture lacks "
-                        "complete timed sample evidence"
-                    )
+                if message.endswith("result=ok"):
+                    if not (head_wait and head_ready and gate_open and first_set_ready):
+                        failures.append(
+                            f"{line.timestamp} successful background capture lacks "
+                            "head-probe/gate/first-set admission evidence"
+                        )
+                    if sample_seconds is None or not sample_completed:
+                        failures.append(
+                            f"{line.timestamp} successful background capture lacks "
+                            "complete timed sample evidence"
+                        )
                 active = False
+                continue
+
+            if active and message.startswith("background capture waiting head-probe "):
+                head_wait = True
+                continue
+            if active and message.startswith("capture head guard "):
+                head_ready = "aligned=True" in message
+                continue
+            if active and message.startswith("capture gate open "):
+                gate_open = True
+                continue
+            if active and message.startswith("capture first-set ready "):
+                first_set_ready = "aligned=True" in message
                 continue
 
             sample_start = re.match(
@@ -578,7 +623,15 @@ class LiveFlowValidator:
         failures = []
 
         for line in session.lines:
-            gate_match = re.match(r"capture gate open cams=(\d+)\b", line.message)
+            probe_match = re.match(
+                r"capture head probe open cams=(\d+)\b", line.message
+            )
+            legacy_gate_match = re.match(
+                r"capture gate open cams=(\d+)\b", line.message
+            )
+            gate_match = probe_match or (
+                legacy_gate_match if expected is None else None
+            )
             if gate_match:
                 if rejection_pending_stop:
                     failures.append(

@@ -150,13 +150,13 @@ namespace IoBridge.ManualControl
             txtIP.Enabled = true;
             btnDisconnect.Enabled = false;
             btnDisconnect.BackColor = Color.Silver;
-            _plc.Dispose();
+            _plc.Disconnect();
         }
 
         private void btnDisconnect_Click(object sender, EventArgs e)
         {
             _timerScan.Stop();
-            _plc.Dispose();
+            _plc.Disconnect();
             ResetUI();
 
             IoLogger.Info("Disconnected by user.");

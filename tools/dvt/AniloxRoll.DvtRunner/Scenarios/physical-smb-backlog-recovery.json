@@ -127,9 +127,9 @@
     {
       "Id": "local-io-idle",
       "Contract": "H1",
-      "Title": "等待模擬 IO 連線並進入待機",
-      "Action": "wait-element",
-      "Target": "待機",
+      "Title": "等待模擬 IO 完成安全握手",
+      "Action": "wait-log",
+      "Pattern": "\\[OutputHealth\\] resolve code=IoConnection",
       "TimeoutSeconds": 25
     },
     {

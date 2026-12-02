@@ -52,14 +52,15 @@ class CaptureFlowValidator:
             line for line in session.lines
             if line.message.startswith("capture layout ")
         ]
+        aborted_ids = self._check_abort_cleanup(session, report)
         if not plans and not csv_lines:
             report.add(self.domain, "C0", CheckStatus.NOT_COVERED, "本 session 無存檔/檢測輸出")
         else:
             self._check_capture_plan(plans, report)
             self._check_config_snapshots(configs, report)
             self._check_first_records(plans, records, report)
-            self._check_capture_finalize(plans, finalizes, report)
-            self._check_report_cache(plans, report_caches, report)
+            self._check_capture_finalize(plans, finalizes, aborted_ids, report)
+            self._check_report_cache(plans, report_caches, aborted_ids, report)
         self._check_final_layout(plans, finalizes, layout_lines, report)
         self._check_output_health(session, report)
         return report
@@ -110,7 +111,50 @@ class CaptureFlowValidator:
             + (f"；首例 {failures[0]}" if failures else ""),
         )
 
-    def _check_capture_finalize(self, plans, finalizes, report: CheckReport) -> None:
+    def _check_abort_cleanup(self, session: FlowSession, report: CheckReport):
+        lines = [
+            line for line in session.lines
+            if line.message.startswith("capture output aborted ")
+            or line.message.startswith("capture abort cleanup failed ")
+        ]
+        if not lines:
+            report.add(
+                self.domain,
+                "C3.abort-cleanup",
+                CheckStatus.NOT_COVERED,
+                "session has no rejected capture start",
+            )
+            return set()
+
+        pattern = re.compile(
+            r"^capture output aborted grab=(?P<grab>\S+) reason=(?P<reason>\S+) "
+            r"drained=True archiveDeleted=(?P<archive>True|False) "
+            r"csvRowsDeleted=(?P<rows>\d+)$"
+        )
+        aborted_ids = set()
+        failures = []
+        for line in lines:
+            if line.message.startswith("capture abort cleanup failed "):
+                failures.append(f"{line.timestamp} {line.message}")
+                continue
+            match = pattern.match(line.message)
+            if match is None:
+                failures.append(f"{line.timestamp} malformed abort cleanup")
+                continue
+            aborted_ids.add(match.group("grab"))
+
+        report.add(
+            self.domain,
+            "C3.abort-cleanup",
+            CheckStatus.PASS if not failures else CheckStatus.FAIL,
+            f"aborted={len(aborted_ids)} invalid={len(failures)}"
+            + (f"; first={failures[0]}" if failures else ""),
+        )
+        return aborted_ids
+
+    def _check_capture_finalize(
+        self, plans, finalizes, aborted_ids, report: CheckReport
+    ) -> None:
         planned_ids = {
             current_id
             for line in plans
@@ -151,7 +195,7 @@ class CaptureFlowValidator:
                 "本 session 沒有完成 Stop 後封裝收尾",
             )
             return
-        missing = sorted(planned_ids - completed_ids)
+        missing = sorted(planned_ids - completed_ids - aborted_ids)
         if missing:
             failures.append("缺完成：" + ",".join(missing[:3]))
         report.add(
@@ -163,7 +207,9 @@ class CaptureFlowValidator:
             + (f"；首例 {failures[0]}" if failures else ""),
         )
 
-    def _check_report_cache(self, plans, cache_lines, report: CheckReport) -> None:
+    def _check_report_cache(
+        self, plans, cache_lines, aborted_ids, report: CheckReport
+    ) -> None:
         if not cache_lines:
             report.add(
                 self.domain,
@@ -209,7 +255,7 @@ class CaptureFlowValidator:
                     f"{line.timestamp} grab={current_id} captures={captures} merged={merged}"
                 )
 
-        missing = sorted(planned_ids - seen)
+        missing = sorted(planned_ids - seen - aborted_ids)
         if missing:
             failures.append("missing=" + ",".join(missing[:3]))
         report.add(

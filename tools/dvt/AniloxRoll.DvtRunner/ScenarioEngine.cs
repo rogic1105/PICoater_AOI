@@ -118,7 +118,28 @@ namespace AniloxRoll.DvtRunner
                         $"[{step.Contract}] 開始：{step.Title} ({step.Action})");
                     try
                     {
-                        string detail = await ExecuteStepAsync(step, cancellationToken);
+                        string detail;
+                        using (var stepTimeout =
+                            CancellationTokenSource.CreateLinkedTokenSource(
+                                cancellationToken))
+                        {
+                            if (step.TimeoutSeconds > 0)
+                                stepTimeout.CancelAfter(
+                                    TimeSpan.FromSeconds(step.TimeoutSeconds));
+                            try
+                            {
+                                detail = await ExecuteStepAsync(
+                                    step, stepTimeout.Token);
+                            }
+                            catch (OperationCanceledException) when (
+                                !cancellationToken.IsCancellationRequested &&
+                                stepTimeout.IsCancellationRequested)
+                            {
+                                throw new TimeoutException(
+                                    $"Step timed out after {step.TimeoutSeconds}s: " +
+                                    $"{step.Id} ({step.Action})");
+                            }
+                        }
                         Output?.Invoke(
                             $"[{step.Contract}] 完成：{step.Title} - {detail}");
                         Raise(i, step, StepStatus.Passed, detail);
