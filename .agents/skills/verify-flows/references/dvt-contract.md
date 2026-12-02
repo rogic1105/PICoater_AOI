@@ -189,6 +189,9 @@ IC state viewX a~b viewY c~d                 ← ImageDisplayView.FlowViewState�
 IC|WF viewEdges X …｜Y …                     ← 拖曳放開時畫面四邊（滑鼠驅動，與 IC state 同源不同路）
 ```
 
+`IC state`／`WF state` 的 1 秒節流必須使用可跨 `Environment.TickCount` 有號轉負與回繞的
+unsigned elapsed 計算；程式連續運行超過 24.9 天後仍須持續輸出快照，不得因 signed 比較永久靜默。
+
 **方向判讀基準（關係跑掉＝哪層壞，直接定罪）**：
 | 量 | 由上而下（TopToBottom） | 由下而上（BottomToTop） |
 |---|---|---|
@@ -238,7 +241,8 @@ IC|WF viewEdges X …｜Y …                     ← 拖曳放開時畫面四�
 | State | Event | Next State | Action |
 |---|---|---|---|
 | Closed | Arm/Open | AwaitingHeadProbe | 每台第一個跨邊界 callback 只收時間戳並丟棄，不進產品流程 |
-| AwaitingHeadProbe | 全台 probe 到齊且同板 spread ≤ 5ms | AwaitingFirstSet | 發布 `capture head guard ... aligned=True`，下一組才可進產品流程 |
+| AwaitingHeadProbe | 全台 probe 到齊且同板 spread ≤ 5ms | AwaitingOutputCommit | 發布 `capture head guard ... aligned=True` 並喚醒 Form；產品幀仍不得進入處理或存檔 |
+| AwaitingOutputCommit | GrabId、output owner、capture plan、停止條件皆就緒 | AwaitingFirstSet | 提交正式產品 gate，下一組才可進產品流程 |
 | AwaitingHeadProbe | probe 相位超限 | Rejected | 立即關產品 gate、完成 waiter=False、停止本輪，不得出現 firstFrame／CSV／存檔 |
 | AwaitingFirstSet | 全台首組產品幀到齊且相位通過 | Active | 完成 waiter=True；Time 從此刻起算 |
 | AwaitingFirstSet | 首組相位超限 | Rejected | 關產品 gate、停止本輪並標記 phase invalid |
@@ -348,6 +352,13 @@ Boundary invariants:
   cameras must then produce `capture head guard ... aligned=True` before any first accepted set.
 - `capture head guard ... aligned=False` must close the product gate and stop the capture without
   any `capture first-set ready`, `firstFrame`, CSV record, or persisted image for that grab.
+- Idle standby verification uses a 4.5 ms guard band before the 5.0 ms product-frame limit. A
+  standby sample above the guard band must invalidate readiness and resynchronize before the next
+  gate-open; it must not defer that decision to the first persisted frame set.
+- If the formal first set still crosses 5.0 ms after an accepted head probe, stop the capture,
+  drain all queued saves, delete that GrabId's `.acap`, and atomically remove only that GrabId's
+  CSV rows. The terminal evidence is `capture output aborted ... drained=True` with deletion
+  counts; a partial archive or CSV row after that line is a contract violation.
 - IO start is level-sensitive only while the controller is `Idle`. `Running` and
   `AwaitingStartLow` consume that HIGH, so a fixed-target or safety stop cannot reopen repeatedly
   until DI first returns LOW.
@@ -359,6 +370,13 @@ Boundary invariants:
   `StopGrab`; that would consume the next HIGH while the previous grab is still closing.
 - A phase fault may reject the next IO pulse, but must not silently shorten an already accepted
   machine pulse.
+- **IO 暫停只封鎖新 Start，不得吞掉既有擷取的終止事件**：在 DI High 且
+  `IoSignal` 擷取已開啟時按下暫停，後續 `StartLow`、`CommunicationLost` 或
+  `PlcAliveLost` 仍須進入 `CaptureStopCoordinator` 並關閉本輪 gate；否則 falling edge
+  已被 controller 消耗，畫面會無限取圖。暫停發生在 gate 開啟前則取消該次 pending
+  request；gate 開啟後 ownership 已交給停止協調器，不得再以事後的 `io-suspended`
+  將成功 Start 改判 rejected、把 IO FSM 退回 Idle。`Time`／`Height` 擷取仍由自己的
+  停止條件收尾，IO Low 只能記 ignored。
 
 IO edge log-flow (this supersedes the legacy `reason=start` sequence below for IO starts):
 ```
@@ -370,21 +388,27 @@ Tbg: acquisition idle prepare ready cams=P
 
 T1: acquisition start path=verified-standby cams=P
 T1: StartGrab...
-T1: capture plan grab=...
-T1: IO grab request stopCondition=IoSignal|Time|Height stopOnLow=True|False
-T1: grab stop armed condition=IoSignal limit=Ns configured=10s grace=Gs source=io grab=...
-    | grab stop waiting condition=Time configured=Ns source=io grab=...
-    | grab stop armed condition=height limit=Hpx source=io grab=...
-T1: capture gate open cams=P warm=True path=verified-standby
+T1: capture head probe open cams=P warm=True path=verified-standby
 Tn: capture head frame dropped camN tick=T reason=cross-boundary × P
 Tn: capture head phase system=S cams=... periodMs=... periodMismatchMs=...
     spreadTicks=D spreadMs=X limitMs=5.000 measurable=True aligned=True
 Tn: capture head guard path=verified-standby cams=... aligned=True
+T1: capture plan grab=...
+T1: IO grab request stopCondition=IoSignal|Time|Height stopOnLow=True|False
+T1: grab stop armed condition=IoSignal limit=io-low configured=10s grace=unused source=io grab=...
+    | grab stop waiting condition=Time configured=Ns source=io grab=...
+    | grab stop armed condition=height limit=Hpx source=io grab=...
+T1: capture gate open cams=P warm=True path=verified-standby
 Tn: capture first-set phase system=S cams=... periodMs=... periodMismatchMs=...
     spreadTicks=D spreadMs=X limitMs=5.000 measurable=True aligned=True
 Tn: capture first-set ready path=verified-standby cams=... aligned=True
 Tn: grab stop armed condition=Time limit=Ns configured=Ns grace=0s source=io
     start=first-set grab=...                                              ← 僅 Time 模式
+
+（DI High 且本輪仍在擷取時按 IO 暫停）
+T1: ui:【IO暫停】鈕 → 暫停
+T1: IO pause activeCapture=True stopCondition=IoSignal preserveTerminalStop=True
+T1: IO grab stop accepted reason=StartLow stopCondition=IoSignal drainTail=True
 
 T1: capture tail begin cams=... timeoutMs=N
 Tn: capture tail frame accepted camN tick=T
@@ -401,14 +425,16 @@ CameraStatusTimer_Tick@LiveCameraManager.Telemetry.cs
     -> SynchronizeAcquisitionAsync(reason=idle) -> MarkCapturePhaseVerified
 
 IoStartGrabAsync@AniloxRollForm.IoControl.cs
+ -> GetIoGrabRequestInvalidReason（IO 暫停使 pending request 失效）
  -> snapshot CaptureStopCondition and set IoGrabController.StopCaptureOnStartLow
  -> TryGetCaptureStandbyReady
  -> ToggleLiveGrabAsync(ioControlled=true)
     -> StartGrabAsync(requireVerifiedStandby=true)
        -> verified standby: no Pause/Resume/fixed delay/next-frame target
+    -> gate 已開且 IsLiveGrabbing=True：先 NotifyGrabStarted；不得再走 post-start rejected
     -> capture plan + selected duration/height guard
     -> Arm@CaptureStopCoordinator.cs
-       -> IO: ArmedIo + GrabDurationCoordinator safety timer
+       -> IO: ArmedIo; no timer, only an IO stop request may terminate the capture
        -> Time: WaitingForFirstSet (no timer)
        -> Height: ArmedHeight (common-row threshold)
     -> OpenCaptureGate -> ArmCaptureBoundary
@@ -426,12 +452,17 @@ ProcessingFunction@MilCamera.cs
              -> terminal request only in ArmedHeight at the snapshotted threshold
 
 IoStopGrabAsync@AniloxRollForm.IoControl.cs
+ -> 不以 _isIoSuspended 擋掉 StartLow/CommunicationLost/PlcAliveLost
  -> TryRequestIoStop@CaptureStopCoordinator.cs evaluates the snapshotted state and IoStopRequestReason
  -> IO condition + StartLow: ToggleLiveGrabAsync(drainIoTail=true)
     -> DrainIoTailAsync: exactly one newer completed frame per connected camera, or timeout
     -> StopGrab
  -> IO condition + PlcAliveLost/CommunicationLost: ToggleLiveGrabAsync(drainIoTail=false) -> StopGrab immediately
  -> Time/Height condition + any IO stop reason: log ignored and keep the product capture gate open
+
+lblIoConn_Click@AniloxRollForm.IoControl.cs
+ -> 暫停：遞增 _ioGrabRequestGeneration，取消尚未開 gate 的 IO Start
+ -> 已開 gate：保留 CaptureStopCoordinator 的終止事件 ownership
 
 HandleCaptureStopRequested@AniloxRollForm.Live.cs
  -> ToggleLiveGrabAsync
@@ -444,7 +475,7 @@ Capture stop state table (the coordinator is the only owner of these transitions
 
 | Current state | Event | Next state | Action |
 |---|---|---|---|
-| Idle | Arm(IO) | ArmedIo | Snapshot condition/limit/grab; arm configured time + boundary grace safety timer |
+| Idle | Arm(IO) | ArmedIo | Snapshot condition/grab; do not start a timer |
 | Idle | Arm(Time) | WaitingForFirstSet | Snapshot condition/limit/grab; do not start timer |
 | Idle | Arm(Height) | ArmedHeight | Snapshot height/grab; watch common accepted rows |
 | WaitingForFirstSet | FirstSetReady | ArmedTime | Arm configured fixed timer |
@@ -452,10 +483,19 @@ Capture stop state table (the coordinator is the only owner of these transitions
 | ArmedIo | START Low | StopPending | One terminal request with tail drain |
 | ArmedIo | PLC alive lost / communication lost | StopPending | One terminal request without tail drain |
 | WaitingForFirstSet / ArmedTime / ArmedHeight | Any IO stop request | unchanged | Ignore IO stop; fixed target remains authoritative |
-| ArmedIo / ArmedTime | TimerElapsed | StopPending | One terminal request |
+| ArmedIo | TimerElapsed | ArmedIo | Ignore; IO Low remains authoritative |
+| ArmedTime | TimerElapsed | StopPending | One terminal request |
 | ArmedHeight | CommonRows >= snapshotted height | StopPending | One terminal request |
 | StopPending | Any terminal trigger | StopPending | Ignore duplicate |
 | Any active state | Complete / Cancel | Idle | Disarm generation timer and clear snapshot |
+
+IO stopping quantitative rules:
+- For `CaptureStopCondition=IoSignal`, `capture tail begin` must not precede the observed START falling edge.
+- The expected falling-edge-to-`capture tail begin` latency is `0..500 ms`; a larger value is a latency warning,
+  while a negative value is a contract failure.
+- `TimerElapsed` must never create a terminal request while the coordinator is `ArmedIo`.
+- `StartLow` is the only normal IO terminal request and must set `DrainIoTail=True`; connection-loss requests
+  may stop immediately without tail drain.
 
 **log-flow（執行期腳印＝判準）**
 ```
@@ -471,20 +511,27 @@ T1: acquisition sync complete reason=start attempts=A cams=P phase=True
 T1: capture charts reset reason=start-grab
 T1: StartGrab（cams=M）
 T1: ApplyMainDisplayMode → 同模式    ← 冪等：不得出現 create/teardown 行
-T1: WF reset generation=G pendingDropped=N queuedDropped=N writerActive=B clearTile=True
+T1: WF reset generation=G expected=1,2,... pendingDropped=N queuedDropped=N writerActive=B clearTile=True
 T1: viewRange refire reason=capture-start mode=WF|IC
     ← 清除上一輪 Curve 視野後，用主畫面既有幾何主動重發；不得等滑鼠或首幀才補
+T1: capture head probe open cams=P warm=True path=verified-standby|full-sync
+Tn: capture head frame dropped camN tick=T reason=cross-boundary × P
+Tn: capture head guard path=... cams=... aligned=True
+    ← 以上仍是探測階段；未通過不得建立 GrabId、capture output、plan、CSV 或 archive
 T1: capture output begin grab=… date=yyyyMMdd
 T1: capture plan grab=… root=… imageDir=… csv=… archive=….acap assets=… preview=1920x1080x3 scale=…
-T1: grab stop armed condition=IoSignal limit=Ns configured=Ns grace=Gs source=io grab=…
+T1: grab stop armed condition=IoSignal limit=io-low configured=Ns grace=unused source=io grab=…
     | grab stop waiting condition=Time configured=Ns source=io|manual grab=…
     | grab stop armed condition=height limit=Hpx source=io grab=…
     ← 本輪開始時依停止條件只建立一種 owner；Time 此時只等待，不得先啟動 timer
-T1: capture gate open cams=P warm=True   ← P=在線數；必晚於同步完成與 plan/limit，早於所有 firstFrame
+T1: capture gate open cams=P warm=True   ← P=在線數；正式提交，必晚於 head guard 與 plan/limit，早於所有 firstFrame
 Tn: capture first-set ready ... aligned=True
 Tn: grab stop armed condition=Time limit=Ns configured=Ns grace=0s source=io|manual
     start=first-set grab=…                  ← Time 真正起算點；前面的跨邊界丟幀不算入擷取時間
-Tn: WF band first generation=G seq=S ticks=A~B startRow=0 height=H
+Tn: WF band first generation=G seq=S cams=1,2,... expected=1,2,... ticks=A~B startRow=0 height=H reason=complete
+    ← 第一列的 cams 必須等於 expected；缺一台即代表即時瀑布把同一組相機拆成兩列，DVT 直接 FAIL。
+    有明確 expected camera set 時，每台相機第一張已通過 capture gate 的影像各自定義為 seq=0；
+    後續才依該相機硬體 tick 相對第一張的週期差推進 seq，真正掉幀仍保留缺口。
 Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線」相機恰一行，順序不定
 （首幀齊後進入穩態 → 適用「穩態靜默通則」：無互動下不得再有顯示狀態**變更**行。
   狀態**快照**行〔rowChart/WF state/IC state/stats，見§狀態快照儀器〕＝儀器輸出，穩態每秒出現正常）
@@ -518,7 +565,8 @@ Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線�
  │      │  └ 同板 spread≤5ms 才成功；超限最多重試 3 次，失敗不進產品狀態
  │      ├ ResetFlowFirstFrame@LiveDisplayCoordinator.cs（每輪 grab 重驗「幀有流到 view」）
  │      ├ ApplyMainDisplayMode@LiveDisplayCoordinator.cs   ← 冪等（view 已存在早退）＝本 flow 不得出現 create/teardown 行
- │      ├ ResetWaterfallIfActive@LiveDisplayCoordinator.cs → Reset@WaterfallView.cs（清舊圖＋重置 tick 對齊，防新幀接舊網格錯位）
+ │      ├ ResetWaterfallIfActive@LiveDisplayCoordinator.cs → Reset(expectedCameraIds)@WaterfallView.cs
+ │      │  （清舊圖＋固定本輪在線相機集合＋重置 tick 對齊；第一列不得以固定 grace 提前缺相機 flush）
  │      ├ OnCaptureSequenceReset → ResetLiveChartsForDisplayTransition@AniloxRollForm.Live.cs
  │      │  → 清列曲線累積位置、待上畫資料及欄／列相機快取
  │      │  → `capture charts reset reason=start-grab`
@@ -528,20 +576,24 @@ Tn: firstFrame camX WxH → {ImageDisplayView|Waterfall}   ← 每台「在線�
  │      │  └ RefireViewRange@WaterfallView.cs｜ImageDisplayView.cs → ApplyLiveViewRange
  │      └ per-cam SetUserGrabIntent(true)@AniloxCamera.cs
  │         └ SetUserGrabIntent@MilCamera.cs（同步 M_START 已完成；此處只開產品意圖）
- ├（啟動成功）NextGrabId@InspectionLogService.cs → _currentGrabId
+ ├ OpenCaptureGate@LiveCameraManager.cs
+ │  ├ 建立 AwaitingHeadProbe；此時只准探針 callback，不准產品幀
+ │  ├ IsCaptureFrameAccepted@LiveCameraManager.CaptureBoundary.cs
+ │  │  → 每台第一 callback 收 tick 後丟棄
+ │  │  → ValidateHeadBoundaryProbeSet：同板 spread≤5ms 才轉 AwaitingOutputCommit；失敗立即關 gate
+ │  └ WaitForCaptureHeadProbeReadyAsync
+ │     → 未通過直接 StopGrab；不得先產生 GrabId、plan、CSV、archive 或 OutputHealth 存檔失敗
+ ├（head probe 通過）NextGrabId@InspectionLogService.cs → _currentGrabId
  │  ├ BeginCaptureOutput@LiveCameraManager.cs → 每台 CaptureGrabId/CaptureDate 快照
  │  ├ capture plan 行（C1）
  │  └ Arm@CaptureStopCoordinator.cs
- │     ├（IO）ArmedIo＋GrabDurationCoordinator(limit＋boundary grace) → grab stop armed 行
+ │     ├（IO）ArmedIo（不武裝 timer；只接受 IO stop request）→ grab stop armed 行
  │     ├（時間）WaitingForFirstSet，只記 `grab stop waiting`，尚不啟動 timer
  │     └（高度）ArmedHeight，等 OnCaptureCommonRowsCompleted
  │        ← 停止條件與數值在本輪開始時拍快照；PropertyGrid 中途改值從下一輪生效
- ├ OpenCaptureGate@LiveCameraManager.cs
- │  ├ _captureGateOpen=true                         ← 單一全域寫入點；資料 owner 已準備後，7 台 callback 才一起取得資格
- │  ├ IsCaptureFrameAccepted@LiveCameraManager.CaptureBoundary.cs
- │  │  → AwaitingHeadProbe：每台第一 callback 收 tick 後丟棄
- │  │  → ValidateHeadBoundaryProbeSet：同板 spread≤5ms 才轉 AwaitingFirstSet；失敗立即關 gate
- │  │  → 全部在線相機首組產品幀到齊且相位驗證通過才轉 Active
+ ├ CommitCaptureOutput@LiveCameraManager.CaptureBoundary.cs
+ │  ├ AwaitingOutputCommit → AwaitingFirstSet，發布正式 `capture gate open`
+ │  ├ 全部在線相機首組產品幀到齊且相位驗證通過才轉 Active
  │  └ WaitForCaptureFirstSetReadyAsync@LiveCameraManager.CaptureBoundary.cs
  │     → IO／Time／Height 三種停止條件都等待同一個首組結果；失敗一律取消本輪
  │     →（僅時間）ActivateTimeAfterFirstSet@CaptureStopCoordinator.cs
@@ -566,7 +618,14 @@ ProcessingFunction@MilCamera.cs（MdigProcess hook，static）
     │      （佈局=MergeLayout.Compute 唯一來源）→ KickWriter → Task.Run WriteBand（三層背景 memcpy，不卡 UI）
     │      ＋ PushFrame@ThumbStrip.cs（縮圖顯示目前選定層）
     ├（hook 返回 MilCamera 後）CopyDisplayToMergeTarget@MilCamera.cs   ← 合圖貼圖在 grab hook（display buffer 更新後）
-    └ TrySaveCapture@AniloxCamera.cs（→ CameraFrameSaver 背景存檔 → C1/C2）
+    └ TrySaveCapture@AniloxCamera.cs
+       → CameraFrameSaver.TryQueueCapture
+       → CaptureSaveDispatcher（每台相機固定一個 FIFO worker）
+       → CameraFrameSaver.SaveCapture → C1/C2
+       → camera dispose 時排空 queue、關閉 worker、釋放該 worker 的 ThreadStatic JPEG 資源
+       ← 禁止每幀 Task.Run；否則 ThreadPool 擴張會使 Event／Thread handle 在長時間 Grab 下持續增長
+       ← resource-monitor 的 RAM／CPU 探針每次取得 Process 都必須當次 Dispose；
+          禁止把 Process handle 留給 GC，否則反覆 Grab 會呈現階梯式 Event handle 成長
 （顯示重繪，UI 執行緒 T1）
 RefreshMain@ImageDisplayView.cs（33ms _timer）
  ├ UpdateReverseThumbSync@ImageDisplayView.cs（快拖補刷）
@@ -595,6 +654,10 @@ ContentPresented → MainContentPresented@LiveDisplayCoordinator/LiveCameraManag
 只能由 `RowCurveSyncCoordinator.DataAccepted` 在確認 chart 已具備完整資料與視野、即將同步更新時發布；資料仍因缺視野停在
 pending 時不得先記成 present。快速累積時只保留每台最新一筆，禁止
 用固定延遲猜影像完成時間。
+
+上述先後約束只適用「新影像／新 Curve 資料」。單純切換 `hee_VerticalDirection` 時，列圖表會用
+最後一組資料做 mapping-only 重映射；此時允許 `LC row rowChart` 沒有新的 main image，checker
+必須以方向設定 intent 分類，不得拿它和數十秒前的舊影像配對而誤判 Curve 提早。
 
 同步相位不變量：`acquisition sync ready` 取得的 `tick/freq/height/lineRate` 是同一批不可變
 warm snapshot；`acquisition sync phase ... sampleSource=warm-snapshot` 必須只用這批數值計算。
@@ -878,14 +941,27 @@ fit/1x 手勢（合法視野重設主人）：OnMouseDown@ImageCanvas.cs → Mul
 **log-flow（執行期腳印＝判準）**
 ```
 T1: ui:關閉程式
+Tbg: shutdown light off result={sent|not-connected|not-configured|already-disposed|failed}
 Tbg: FreeCameras（cams=M）
 Tbg: TeardownImageDisplay / TeardownWaterfall（有哪個拆哪個）
 T1: shutdown resources released
 T1: （再配置時）F1 全序重跑——view 必須重建+重訂閱新相機批次
 ```
 
+`shutdown light off` 必須早於 `shutdown resources released` 且每次關閉恰一行。光源已連線時只接受
+`sent`；未啟用或未連線可記 `not-configured`／`not-connected`，`failed` 一律是契約失敗。
+關燈與序列埠釋放由 `LightConnectionCoordinator.Shutdown` 同一責任鏈完成，Form 不可只 Dispose COM Port。
+
 **code-flow（靜態地圖＝責任鏈＋載重點；audit 時兩者都要對）**
 ```
+OnFormClosing@AniloxRollForm.cs
+ → ReleaseRuntimeResourcesAsync
+ → ShutdownLightControllerAsync（與 IO／camera 收尾並行，避免相機釋放延遲關燈）
+ → Task.Run(LightConnectionCoordinator.Shutdown)
+    ├ 停止 probe generation＋等待 worker 收尾
+    ├ LightController.TurnOff(channel)
+    └ LightController.Dispose（關閉 COM Port）
+
 ReleaseAsync@LiveCameraManager.cs
  ├ 呼叫端先 _cameraStatusTimer.Stop ＋ IsReleasing=true
  ├ await allocation gate（配置中的 native call 返回前不得釋放）
@@ -927,6 +1003,9 @@ btnLiveGetBackground_Click@AniloxRollForm.Background.cs      intent 行 ui:【�
  │   → ToggleGrab@LiveCameraManager.cs ＋ UpdateGrabButton(true)   ← 借用現有 grab（啟停包夾）
  ├ CaptureAndActivateAsync@BackgroundCaptureCoordinator.cs
  │   ├ 產生 version=`yyyyMMdd-HHmmssfff`
+ │   ├ WaitForCaptureHeadProbeReadyAsync@LiveCameraManager.CaptureBoundary.cs
+ │   ├ CommitCaptureOutput@LiveCameraManager.CaptureBoundary.cs
+ │   │  ← 只開放探針後的新幀；SetCaptureSuppressed 仍禁止 GrabId/CSV/圖片輸出
  │   ├ WaitForCaptureFirstSetReadyAsync@LiveCameraManager.CaptureBoundary.cs
  │   │   ← 全部在線相機首組完整幀到齊且相位通過後，背景採樣秒數才開始計算
  │   ├ 採集迴圈（await Task.Delay(100) × BackgroundSampleSeconds，UI 執行緒非阻塞、按鈕倒數）
@@ -961,7 +1040,7 @@ UpdateStandardBgSubLockState@AniloxRollForm.Background.cs
  ├ 由 OnCamerasHwReady 與光源狀態轉變共同觸發，不依賴兩者誰先完成
  └ 狀態轉變記 `background capture ready=...`
 時間設定不變量：`BackgroundSampleSeconds` 只管本段背景採樣；`GrabLimitSeconds` 只在 F2 正式監控啟動成功後，
-依 `CaptureStopCondition` 作為時間模式停止值或 IO 模式安全上限，兩者不得互相中止。高度模式不武裝此 timer。
+只在 `CaptureStopCondition=Time` 時作為固定停止值；IO 模式只跟隨 IO stop request，高度模式也不武裝此 timer。
 PropertyGrid 分別顯示為檢測設定的 `背景採樣(秒)`，以及「畫布設定」下的
 `停止條件`／`總時間(秒)`／`總高度`。
 預覽背景：
@@ -1012,6 +1091,9 @@ background bind camN mode=standard source=none status=skipped reason=offline
 取得背景非產品採樣：
 background capture ready=True camReady=True lightReady=True grabbing=False
 background capture begin output=disabled
+background capture waiting head-probe timeoutMs=N
+capture head guard ... aligned=True
+capture gate open cams=N ...
 background capture waiting first-set timeoutMs=N
 capture first-set ready ... aligned=True
 background capture sampling start duration=Ns
@@ -1044,12 +1126,21 @@ background apply camN grab=G mode=single source=per-frame width=W
 啟動時 `啟用 IO=否` 不建立空的 `IoConnectionCoordinator`；之後第一次啟用才建立
 乾淨的 controller generation。耐久測試每 2 秒讀取實際 label 文字，不能只驗
 handle 存活；IO、儲存電腦與光源任一文字離開綠燈即失敗。
+
+`virtual-io-recovery` 使用 `IoBridge.IoSimulator --cycles 0` 單獨驗證 H1：主程式先啟動、
+server 後上線仍須完成安全交握；server 正常退出須發布一次斷線；server 重啟後不重開
+主程式即恢復。DI-1 全程 Low，因此此情境不得出現 IO START 或 Grab 請求。
+情境必須先明確停用 IO、清除舊證據，再設定 endpoint 並重新啟用；不可假設執行前 JSON
+與測試值不同，否則相同值不會觸發 controller restart。
 ```
 Tn: ⚠ IO 斷線 ／ IO 恢復連線            ← 光源/儲存分享 同格式
 Tn: ⚠ IO 未連線（開機基線）             ← 首次觀測就不在線（拔線開機/初始化未完，恢復行會跟著出現）
 Tn: 儲存程式 heartbeat 恢復 pid=N age=Ns
 Tn: ⚠ 儲存程式 heartbeat 未回報 reason=…
 T1: IO controller start generation=N endpoint=IP:Port
+IO disabled by settings: wait for the old controller generation to stop, then show the disabled state
+and recompute the manual Grab/background gates. The Grab button must not remain disabled as
+`IO controlling` after the controller has been removed.
 穩態（DVT 每 30 秒）: IO poll state attempts=N successes=N snapshots=N connected=True state=Idle
 設定變更：IO controller stop generation=N reason=settings
         → IO controller start generation=N+1 endpoint=IP:Port
@@ -1086,9 +1177,12 @@ IoGrabController events
   不得擁有 GrabId、相機準備、停止條件、BUSY／MURA 等產品政策。
 - 耐久測試不能只看綠燈；`IO poll state` 的 attempts／successes／snapshots 必須持續增加且相等，
   才能證明背景 polling 與 UI snapshot 鏈仍在運作。
-- Modbus 穩態讀寫保留 `Task` API，但 `IcpDasModbusTcpClient.SendAndReceive` 必須在 worker task
-  使用同步 `Socket.Send/Receive` 與 socket timeout；禁止回到每次 poll 建立
+- Modbus 穩態讀寫保留 `Task` API，但 `IcpDasModbusTcpClient.SendAndReceive` 必須共用單一長駐
+  blocking-I/O worker，並在 worker 內使用同步 `Socket.Send/Receive` 與 socket timeout；禁止每次 poll
+  建立 `Task.Run`，也禁止回到
   `NetworkStream.ReadAsync/WriteAsync`，否則 .NET Framework 會隨輪詢累積 Event／Thread handle。
+- 傳輸生命週期分兩層：握手／輪詢失敗走 `Disconnect`，只關 socket 並允許同一 client 重連；
+  controller 最終關閉才走 `Dispose`，同時收掉長駐 worker。
 - 光源定期健康探測由 `LightConnectionCoordinator` 的單一 `LightProbe` worker 串行執行；
   不得每 2 秒新建 ThreadPool `Task`，否則大型 MIL 程序長時間未 GC 時會累積 Event handle。
 - Form 只保留 IO 擷取 request generation 與 transition gate；controller lifecycle 欄位不得在 Form
@@ -1141,7 +1235,7 @@ TelemetryTimer_Tick
   TCP timeout 必須包含在週期內，不得 timeout 後再重複等待完整週期。
 - **IO 恢復連線的定義＝TCP + 安全交握全過**：`ReconnectTick → ConnectAsync → TryAcceptConnectedModule`
   必須完成 `EnterIdle`（DO1=0 → DO2=0 → DO0=1，ALIVE 最後發布）及一次合法 `ReadDiStatuses`，之後才可
-  `OnConnectionChanged(true)`；任一步失敗須 Dispose 並維持 Disconnected/CommLost，禁止假綠。
+  `OnConnectionChanged(true)`；任一步失敗須 Disconnect 並維持 Disconnected/CommLost，禁止假綠。
 - **連線狀態 SSoT**：業務層一律讀 `IoGrabController.IsConnected`（accepted gate）；TCP 已接上但交握未過時，
   `NotifyGrabStarted/Stopped` 與 `NotifyMuraDetected/ClearMura` 必須靜默拒絕，不得用 `_plc.IsConnected` 繞過。
 - **逾時收口**：`SendAndReceive` 以 socket `SendTimeout/ReceiveTimeout` 將
@@ -1245,6 +1339,8 @@ controller generation 在阻斷狀態下重新連線；安裝器與 Runner 都�
 controller 在裝置停用狀態下探測失敗；恢復 COM17 後才驗證自動重連。
 每輪必須嚴格完成 `⚠ {IO|光源} 斷線 → OutputHealth raise →
 {IO|光源} 恢復連線 → OutputHealth resolve`，最後 IO 回待機且正常關閉。
+自動情境的初始與最終連線判定必須使用上述 Flow／OutputHealth 證據；不得等待畫面上的
+`待機` 文字，因為該文字是操作狀態，不是 TCP、安全交握或健康狀態的真實來源。
 第一次由 `tests/InstallDvtAdminActions.bat` 經 UAC 安裝六個固定白名單排程動作；
 後續 Runner 本身仍以一般權限執行，只能要求封鎖／解除固定 IO、儲存端點及停用／啟用
 固定 COM17，不得建立可執行任意 repo script 的永久提升入口。
@@ -1351,9 +1447,9 @@ Tn: MURA 恢復（v|h）                                                        
 - **唯一輸出路**：`OnLiveCurveData|OnLiveRowCurveData → CheckLiveMura → WarnMuraVisual + NotifyMuraDetected`；
   `OnCameraInspectionResult` 只負責 CSV/遠端存放，不得直接寫 Mura DO。暫停切換由
   `HandleMuraPauseSettingsChanged` 重設兩方向 edge latch 並立即 `ClearMura`，恢復後只接受新的超標事件。
-- 欄方向 `CheckLiveMura("v")` 必須和報表 O/X 共用 `ThresholdContext.EvaluateColumnFailureCause`；
-  `欄曲線判定=顯示平均|顯示最大|顯示兩者` 分別只啟用 Mean、只啟用 Max、或任一超標。
-  列方向維持 Mean/Max 任一超標，不受欄選項影響。
+- 欄列方向 `CheckLiveMura("v"|"h")` 與報表 O/X 必須共用
+  `ThresholdContext.EvaluateColumnFailureCause`；`欄列曲線判定=顯示平均|顯示最大|顯示兩者`
+  分別只啟用 Mean、只啟用 Max、或任一超標，顯示 series 與判定依據必須一致。
 - 違規樣本：chart 明顯超標卻無「MURA 超標」行＝判定鏈斷（2026-07-07 盲測抓到：舊版被
   IO 未連線 early-return 整段跳過＝操作員零警告）。
 
@@ -1372,14 +1468,19 @@ T1: capture plan grab={yyMMdd-HHmmss} root={CaptureRootPath}
     imageDir={root}\yyyy\yyyyMM\yyyyMMdd
     csv={root}\yyyy\yyyyMM\yyyyMMdd.csv
     archive={grabId}.acap
-    assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r
+    assets=raw|proc_c|proc_r|hessian_c|hessian_r|mean_c|max_c|mean_r|max_r
     preview=1920x1080x3
     scale={DefaultSaveResizeScale}
+    hessianScale={DefaultHessianStandardMapScale}
 ```
+- `proc_c/proc_r` 是相容舊資料與快速預覽的 U8 JPEG；`hessian_c/hessian_r` 是正規化前的
+  binary16 標準圖（HSM1，無損壓縮）。兩者不得互相冒充。
+- 新資料的標準圖固定取相機輸入 `/25`，縮小採區塊最大值以保留細線尖峰；改欄／列正規值時只從 HSM1 重新映射顯示與熱力圖，
+  不得重新執行 Hessian。舊資料缺 HSM1 時才回退到 `proc_c/proc_r`。
 - `CaptureRootPath` 預設為 `D:\Anilox\Captures`；遠端預設為
   `\\192.168.10.20\Anilox\Captures`。舊 `Captures_pack` 預設在 JSON 載入時自動升級。
 - `imageDir`、`csv` 與 archive path 必須由 `CaptureStoragePaths` 推導。
-- 新寫端只產生每 Grab 一個 `.acap`；七種獨立 asset 與 frame tick 都在 record 內。舊散檔名稱只保留讀取相容。
+- 新寫端只產生每 Grab 一個 `.acap`；九種獨立 asset 與 frame tick 都在 record 內。舊散檔名稱只保留讀取相容。
 - 這行是每輪 grab 的「存放方式/位置」摘要；逐幀大小與資源量仍歸 `resource-monitor-*.csv`，不得用 `[Flow]` 洗版。
 
 ### C2 檢測 CSV 寫入（每個 grab 首筆 + CFG 變更）
@@ -1408,6 +1509,9 @@ Tn: capture layout final grab=… ops=… start=… speed=N head=H tail=T path=�
   `#CURVE-C,1,grabId,camId,HM_V,meanPeak,maxPeak`：`meanPeak` 是該序號顯示用
   `CurveMean` 的實際峰值，僅比較欄平均閾值；`maxPeak` 是顯示用 `CurveMax` 的實際峰值，
   僅比較欄最大閾值。此摘要覆蓋同 grab/cam 的逐幀暫定結果；監控即時告警仍維持逐幀判定。
+  `#CURVE-C` 與 CSV peak 已經是拍攝當時的正規化值，使用目前 PropertyGrid 重判時必須套
+  `currentHm / captureHm`；只有 `.bin` raw Curve 才套 `captureHm * currentHm`。兩種公式不得共用
+  同一個無語意 `ratio` API，否則畫面可正確但 O/X 與範圍候選排序會漂移。
   `MaxCMean`＝該幀 `MaxC`（column curve）全點平均後除以 255（0~1），是報表範圍 `CurveMax` 候選排序值，**不是 MaxPeak**。
   `MeanRPeak/MaxRPeak`＝同幀 Row curve 峰值除以 255，供報表用當前列正規值／門檻重判 O/X。
 - CSV 讀取唯一格式入口＝`InspectionCsvReader.TryParseRecord`（統計／回顧影像查詢／curve 候選共用）；
@@ -1417,7 +1521,8 @@ Tn: capture layout final grab=… ops=… start=… speed=N head=H tail=T path=�
 **code-flow（曲線統計值寫入）**
 ```
 TrySaveCapture@AniloxCamera.cs
- → CaptureContext.MaxC/MeanR/MaxR → SaveCapture@CameraFrameSaver.cs
+ → CaptureContext.MaxC/MeanR/MaxR → CameraFrameSaver.TryQueueCapture
+   → CaptureSaveDispatcher（per-camera 固定 FIFO worker）→ SaveCapture@CameraFrameSaver.cs
    → ComputeCurveMeanNormalized（sum(MaxC)/length/255）
    ＋ ComputeCurvePeakNormalized（Row peak/255）
    → OnInspectionResult(grabId,camId,file,meanPeak,maxPeak,maxCMean,meanRPeak,maxRPeak)
@@ -1608,6 +1713,60 @@ capture finalize grab=... archive=...acap ... remoteFiles=N
 - Runner 中止或失敗時，必先停止可能仍在進行的 Grab，再終止所有 helper、
   還原 PropertyGrid 並關閉主程式。helper exit code 非 0 直接判 FAIL。
 
+`monitor-io-basic-cycle` 是功能矩陣之前的最小外部測試。Runner 以測試介面設定主程式，
+再啟動 `IoBridge.IoSimulator` 自動模式送一次 `Low → High 10s → Low`；不得使用螢幕座標
+或人工滑鼠控制。單輪必須依序具備：
+
+```
+IO 恢復連線
+IO grab request stopCondition=IoSignal stopOnLow=True
+light turn on result=sent channel=C brightness=255
+capture gate open cams=P
+capture first-set ready ... aligned=True
+WF band first ... reason=complete
+rowCurve present after=mainImage ... mode=WF
+capture tail begin cams=P
+capture gate closed standby=on
+capture report cache grab=... summary=queued peakIndex=ok captures=N merged=N align=tick|filename ms=N
+capture finalize grab=... archive=...acap ... remoteFiles=N
+```
+
+`capture report cache` 是新資料第一次進報表時能立即顯示欄／列 O/X 的存檔收尾契約：
+完整 Grab 必須 `summary=queued`、`peakIndex=ok` 且 `captures=merged`。索引只保存合併後
+可見 Curve 的峰值投影，原始 `.acap`／CSV 仍是真實來源；索引遺失時可由 `.mcsf` 或 bin
+重建。`CAPTURE/C3.report-cache` 驗證此行；舊 Log 沒有這支探針時只列 NOT COVERED。
+
+測試會把光源亮度設為 255 並開啟存檔。光源底層 `TurnOn` 必須回傳成功；`archive` 必須是
+`.acap` 且 `remoteFiles>0`，否則即使畫面曾出現影像也判 FAIL。這條只驗 IO 控制、實際取相、光源與存檔基本鏈；
+通過後才執行布局／方向／檢出標準矩陣，避免將前置連線、顯示設定與演算法問題混成
+同一個失敗。模擬器 result file、Flow log 與封裝檔是證據，畫面旁觀不參與 PASS／FAIL。
+
+`monitor-io-functional-matrix` 把上述 IO 取相鏈與 S1/S2 顯示契約組成同一個功能矩陣，
+不是只驗 PropertyGrid 能寫入。三輪都由 `IoBridge.IoSimulator` 的 START High/Low 驅動：
+
+| 輪次 | 主畫面／方向 | 布局 | 檢測與顯示 |
+|---|---|---|---|
+| 1 | 瀑布／由下而上 | 基準 OPS、Start、Crop | 欄強化、欄列皆檢出、Mean+Max |
+| 2 | 即時／由上而下 | 改 Cam1 OPS、Cam2 Start、Crop | 欄強化、只判欄、另一組正規值與門檻 |
+| 3 | 瀑布／由下而上 | 再改 OPS、Start、Crop | 點列圖表切列強化、只判列、另一組正規值與門檻 |
+
+每輪在自己的 evidence window 執行 `verify-monitor-functional-cycle`，必須同時符合：
+
+- `rowCurve present after=mainImage ... mode=WF|IC`，禁止 Curve 早於主畫面。
+- `live enhance enabled=... direction=raw|column|row scope=all-cameras` 等於該輪真正選擇的圖層。
+- `live pixel-curve probe` 欄、列皆有樣本且無 `mismatch`；目前顯示軸至少一筆 `match`，
+  證明送入主畫面的完整影像資料最大值與同 native frame 的 max Curve 相同。
+- `LC row rowChart dir=...` 與上下方向相同；瀑布內容錨定端必須為由上而下=頂、由下而上=底；
+  即時 `IC state viewY` 的大小順序必須符合相同方向。
+- 光源亮暗替代刺激的 mean／max、門檻、模式與 O/X 必須能由同一公式重新計算得到；
+  只判欄或只判列時不得要求被停用方向的刺激樣本。
+- OPS／Start 的 `displayLayout applied` 必須帶七槽完整快照，Crop 必須有
+  `displayCrop applied ... scope=main+column-chart data=unchanged`；最後仍跑
+  `check_all_flows.py` 交叉驗證 route、latest-only、布局與方向全 session 契約。
+
+這個情境需要真實相機與光源；模擬器只替代 PLC。兩台在線時只能證明兩台矩陣，
+不得宣稱七台滿載已覆蓋。光源亮暗仍只屬 S1 替代刺激，不代表真實 Mura 光學準確度。
+
 `physical-capture-soak` 將同一契約延伸為耐久驗證，不另造產品判準：
 
 - IO 模擬器固定 `High 10s / Low 4s`，測試時間只換算完整循環數；結束必落在 Low。
@@ -1664,15 +1823,32 @@ python tools/python/check_review_flows.py [trace.log]    # 預設抓最新 log�
 T1: ui:【讀取資料】鈕（Review）
 T1: RV folder selected root=…
 T1: RV repo scan begin root=…
-Tn: RV repo scan root=… files=N csvRecords=C csvArchives=A archiveFallback=F legacy=L ms=M
+Tn: RV repo scan root=… files=N csvRecords=C csvArchives=A archiveFallback=F legacy=L enumMs=E archiveIndexMs=A metadataMs=I periodMs=P ms=M
+    ← `csvRecords` 是建立封裝影像索引時實際解析的 CSV record 數；純 legacy 目錄沒有 `.acap` 時必為 0，
+      報表的 CFG／判定索引仍由後續 `DT stats snapshot` 單次解析，不得在回顧索引重複解析。
+    ← `enumMs/archiveIndexMs/metadataMs/periodMs` 是四段可加總的索引成本，用來區分冷磁碟列舉、
+      封裝映射、影像 metadata 去重及時序索引；30,000 筆效能修改必須比較各段，不可只看總時間。
     ← 索引工作在背景執行，UI 不得出現同時窗 `UiStall`；有每日 CSV 的 `.acap` 直接以 CSV
       FileName 建時序索引，不逐包掃 payload。只有沒有 CSV 對應的封裝才計入 `archiveFallback`。
     ← `python tools/python/measure_display_performance.py --latest` 分別統計清單、縮圖換圖與完整圖載入，
       不得把清單掃描耗時誤判成圖片解碼耗時；`--strict` 用於完整效能驗收。
+T1: RV combo fill count=N mode=review-first
+T1: RV catalog ready grabs=N source=image-index
+    ← 大量資料的第一張圖不得等待完整報表 CSV 統計。影像索引完成後先用同一份 timestamp 索引建立
+      Review 序號清單並顯示最新資料；`DT stats snapshot` 必須晚於第一筆 `RV loadGrab done`。
 T1: （首次）RV EnsureImageDisplay create（thumbs=7）
 T1: RV loadGrab begin {grabId}（proc=…）
 Tn: RV loadGrab paths {grabId} root=… images=N cams=P cfg=yes|no align=tick|filename source=acap|legacy
     ← CSV 已選到的單序號必須 images>0 且 cams>0；`R2.assets` 自動判斷，避免索引存在但實體輸出不可讀
+Tn: RV hessian standard {grabId} dir=C|R gain=G scale=S sampleMin=A sampleMax=B sampleMean=M
+    ← G 是目前 PropertyGrid 正規值的線性顯示增益；A/B/M 是送進主畫面的實際灰階抽樣值，
+      不是由設定值反推的預期值。同一 grabId、同一 dir 下 G 增加時，sampleMean/sampleMax 不得下降，
+      且同方向 Curve 必須一起增加；任一關係相反即代表設定有到但顯示資料未生效。
+    ← 新資料選強化圖時，完整圖從正規化前 HSM1 依目前欄／列正規值 M 映射；S 是相機原圖到
+      本次顯示資料的總縮小倍率（HSM1 目前為 25）。同一 grab 改 M 只准重載顯示圖，不重算 Curve/Hessian。
+      prefit `/5` 像素尺寸與 HSM1 `/25` 上畫尺寸可以不同，但換算後的物理 X/Y 範圍必須相同；
+      `feedScale` 已代表整數總倍率，row pitch 只可再乘 `exactScale/feedScale` 的小數修正，不得重複乘 `/5`。
+      舊資料沒有 HSM1 時不出此行，合法回退到 `_proc_c/_proc_r.jpg`。
 T1: RV prefit {grabId} content=WxH viewport=WxH viewX=L~R viewY=T~B
     ← 只讀 JPEG 表頭＋CFG，完整解碼前先由主畫面同源公式算好欄／列視野
 T1: RV prefitPaint {grabId} chart=col|row after=Nms axis=A~B/view=L~R
@@ -1691,7 +1867,13 @@ T1: RV chartRange {grabId} chart=col|row axis=A~B/view=L~R
       圖片／Curve 上畫後若又出現不同的 chart axis 或 view，代表座標仍有二次跳位，不能因首個
       prefitPaint 很快就判綠。主畫面視野同時擁有 Axis 與 ScaleView；Curve 資料長度不得擴張座標軸。
 T1: RV pushFrames P/7（merge=True, feedScale=…, chartView=publish）   ← P=該 grab 有影像的相機數；缺台=黑占位
+Tn: RV image load worker {grabId} queueMs=Q loadMs=L storage={acap|legacy}
+T1: RV image load apply {grabId} queueMs=Q loadMs=L applyMs=A
 T1: RV loadGrab done {grabId}（…ms）
+Tn: DT stats snapshot csv=C records=R grabs=N ms=M
+T1: RV statistics ready grabs=N catalogMatch=True|False
+    ← CSV 仍須在同一次【讀取資料】完成；`catalogMatch=True` 時不得重填 Review ComboBox 或重載第一張圖。
+      False 代表影像與報表序號不一致，只能校正清單並保留既有選取，不可靜默隱藏資料。
 （若由 Data 頁隱藏預載：切到回顧後延後一個 UI message，出現 `RV tabVisible repaint view=True` →
  `RV visiblePaint ready=True lod=… size=WxH`；以可見尺寸補 LOD tile + paint，不重讀檔、不重設視野）
 （grab 中按：另會出現 DisableGlobalMerge 等監控行——歸本 intent 管，見孤兒判讀規則）
@@ -1701,7 +1883,7 @@ T1: RV loadGrab done {grabId}（…ms）
 log 留 `RV|DT data root upgraded from=… to=…`。其他外部封存資料夾仍保留使用者選擇。
 開機自動恢復上次位置不在此限。
 大量資料不變量：`ImageRepository.LoadDirectory` 與 `InspectionStatisticsService.LoadSnapshot` 必須在
-背景執行；四個 30,000 筆序號 ComboBox 仍以 `AddRange` 批次填入，但每個 ComboBox 完成後必須讓出
+背景執行並採「先回顧首圖、後完整報表統計」的串行磁碟策略，不得平行搶冷磁碟；四個 30,000 筆序號 ComboBox 仍以 `AddRange` 批次填入，但每個 ComboBox 完成後必須讓出
 一次 UI message（`DT combo fill count=N yieldMs=50`）。總載入時間可超過一秒，期間不得形成連續
 `UiStall >1000ms`。
 載入 busy 視覺唯一 owner＝`BusyUiBinder`；`AniloxRollPresenter.BusyStateChanged` 與
@@ -1726,17 +1908,19 @@ T1: RV curves {grabId}（…ms） presentation=progressive|latest
  切時序／重讀資料等明確離開單序號情境才 stale-drop）
 Tn: RV thumbnail begin {grabId}
 Tn: RV thumbnail coalesced {grabId} skipped=N minCycleMs=33
-T1: RV thumbnail done {grabId} total=Nms decode=Nms images=P ratio=R source=atlas|frames cache=cold|join|hit atlas=WxH|none
+T1: RV thumbnail done {grabId} total=Nms decode=Nms images=P ratio=R source=atlas|frames|hessian cache=cold|join|hit atlas=WxH|none
     或 RV thumbnail unavailable {grabId}（Nms）／RV thumbnail stale-drop {grabId}（Nms）
 Tn: RV plan prepare begin {grabId}｜RV plan prepare reuse-inflight {grabId}
     ← Curve／縮圖／完整圖共用同一份 layout+CFG 準備工作；同 grabId 不得各自重讀同一份日 CSV
-    ← `.acap` 有內嵌預覽時，快滾可先上低解析圖片；已開始的圖片准依序完成上畫，
+    ← 原圖快滾優先使用 `.acap` 內嵌 atlas；強化快滾若有 neutral Hessian standard map，
+      必須依目前正規值即時重建並記 `source=hessian`，不得顯示 capture-time 強化 JPEG。
+      舊資料缺 standard map 才允許退回 atlas／逐幀縮圖；已開始的圖片准依序完成上畫，
       尚未開始的中間 intent 合併為最新一筆，不顯示 busy cursor。
       `atlas`＝所選 raw／proc C／proc R 只讀一筆 1080p 預覽合圖；`frames`＝舊逐幀縮圖 fallback
 （影像 debounce 250ms：滾動中不發完整載入；停下才同步日期/時間、載「最後選取」完整圖；session 也只在 settle 落盤一次）
 T1/Tn: RV loadGrab begin {grabId} → RV loadGrab paths … → RV prefit …
   → （尺寸改變）RV lodRebind merge …（fit reset）
-  → RV fit(record-change) → RV pushFrames → RV loadGrab done
+  → RV image load worker → RV fit(record-change) → RV pushFrames → RV image load apply → RV loadGrab done
 Tn: RV prefetch begin center={grabId} neighbors={next}|{previous}
  → RV prefetch ready center={grabId} neighbor={neighborId} thumbnail=cold|join|hit total=Nms
  或 RV prefetch unavailable center={grabId} neighbor={neighborId} error=no-preview
@@ -1748,6 +1932,9 @@ Tn: RV prefetch begin center={grabId} neighbors={next}|{previous}
   **Data tab 同步（統計/Mura 圖重算）也只在 settle 後做一次、排在影像之後**——唯一觸發點
   `SyncDataTabFromReviewSettled@AniloxRollForm.Data.cs`，不得回到逐格 inline
   （2026-07-10 定罪：逐格全量重算＝快撥 UiStall 5.7s＋曲線快路全餓死）。
+- **圖片載入三段計時**：`queueMs`＝所選圖片工作等候背景執行緒的時間、`loadMs`＝實際讀檔／解碼／合圖、
+  `applyMs`＝UI 上畫與 Curve 套用。報表舊 bin 補算必須走獨立背景工作，不得讓所選圖片 `queueMs`
+  因大量 fallback 升到秒級；畫面空白時先依三段數字定罪，不得只靠肉眼判斷。
 - **預覽是可重建快取，不是真實來源**：新格式每個 grab 內嵌 raw／proc C／proc R 各一筆
   `PreviewAtlas`；每筆是先依 tick 時間軸將各相機垂直拼接，再橫向裝入單張
   `<=1920×1080` JPEG，並保存 camera rectangle 與原始寬高。快滾只讀／解碼所選模式一筆，
@@ -1833,7 +2020,9 @@ OnReviewGrabIdSelected@AniloxRollForm.Data.cs
  │  │  └ CanApplyStarted（新 intent 不作廢 running；明確切模式／完整圖載入才 stale-drop）
  │  ├ ReviewAsyncLruCache（24 筆／96 MB；single-flight，前景可 join 相鄰預載）
  │  ├ Load(useThumbnail=true)@ReviewImageDataLoader.cs（cache miss 才執行）
- │  │  ├ TryLoad@CapturePreviewAtlasCodec.cs
+ │  │  ├ 強化＋standard map available → StitchCamera(useThumbnail=true, standardDisplayGain=current)
+ │  │  │  └ HessianStandardMapCodec.Decode＋ToGray8（目前正規值重建；source=hessian）
+ │  │  ├ 原圖或缺 standard map → TryLoad@CapturePreviewAtlasCodec.cs
  │  │  │  └ ReadAsset(PreviewAtlas raw|C|R) 一筆 → JPEG 解碼一次 → camera rectangle 記憶體切片
  │  │  └ atlas miss → StitchCamera(useThumbnail=true)@GrabImageStitcher.cs（舊逐幀縮圖 fallback）
  │  └ StitchedImagesReady(chartView=preserve)（只換低解析圖片，不重讀／重畫 Curve）
@@ -1874,7 +2063,7 @@ OnReviewGrabIdSelected@AniloxRollForm.Data.cs
 |---|---|---|
 | `Full` | 新序號 settle 後載圖 | 發布 prefit、載入 bin，並以實際圖片視野覆核 Curve |
 | `ReuseSharedCurves` | 報表已載 Curve 後切到回顧 | 套用報表共用快照，不重讀 bin；仍為新序號建立 fit |
-| `ImageVariantOnly` | 同序號切原圖／欄強化／列強化 | 只解碼並換圖；不 Suspend、不 prefit、不讀 bin、不發布 view range、不重畫 Curve |
+| `ImageVariantOnly` | 同序號切原圖／欄強化／列強化 | 只解碼並換圖；不 Suspend、不 prefit、不讀 bin、不發布 view range、不重畫 Curve；以物理 mm 保存並還原主畫面視野 |
 
 快速滾動的 latest-only 機制只適用「新序號」；同序號切圖片版本必須保留現有 Curve 與視野，
 不得用完整載入來間接重畫。
@@ -1948,6 +2137,44 @@ T1: setting route {屬性名} owner={owner|None} effects={effect+effect|None}
     ← 每個 setting intent 的下一行；分類一次後才執行副作用
 （之後的反應行歸此 intent 管）
 ```
+
+**PropertyGrid 全參數矩陣（自動 DVT）**：
+
+- Runner 必須先依 PropertyGrid 顯示名稱與 occurrence 直接定位屬性列；可寫入的編輯器
+  優先以 `ValuePattern` 直接設定。唯讀標準值下拉改依完整選項文字直接選取；只有 UI
+  Automation 未暴露可見 `ListItem` 時，才允許以 `Home + Down` 逐項選取作為相容備援。
+  每條路都必須讀回實際顯示值後才算成功，矩陣報告並須留下各路徑的使用次數。
+
+- `tools/dvt/AniloxRoll.DvtRunner/PropertyGridCoverage.json` 是可編輯欄位的測試目錄；
+- `AppRole` 變更必須出現「重新開啟程式後生效」提示；Runner 按下「確定」後，主程式必須能正常關閉，且測試結束還原原本 `app-mode.json`。
+  Runner 用 reflection 對照 `InspectionSettings` 的 browsable、非唯讀屬性。新增、刪除、
+  顯示名稱／類別／同名 occurrence 改變但目錄未同步，`audit-property-catalog` 必須 FAIL。
+- 目前 58 項分為 `role`、`layout`、`inspection`、`capture-policy`、
+  `display-report`、`storage-logging`、`bridge`。每項至少測兩個不同值；每次 UI 提交後
+  必須等到同一 internal name 的 `setting route`，不能只相信 PropertyGrid 畫面已改字。
+- 每個群組至少要被一個 scenario 的 `exercise-property-group` 引用；未引用的群組視為
+  測試洞，Runner 載入情境時即 FAIL。
+- 群組依目錄順序累積套值，因此同一群組會自然形成多參數交叉狀態；Bridge 獨立情境，
+  避免刻意斷線污染一般 UI 測試。全部情境無論成功、中止或失敗都須還原原值。
+- `AppRole` 會重建完整 UI Accessibility 樹，必須放在一般矩陣最後只做一次 UI 切換；
+  route 成功後關閉程式，再還原 Runner 啟動前保存的 `Config/app-mode.json`，不得持有舊
+  AutomationElement 嘗試反向切換。
+- 此矩陣只證明「可輸入／可保存／唯一 owner 路由」。需要真實影像或硬體結果的功能，
+  仍須由 S1、F2/F3/F4/F8、R/D、H 專用情境驗證，不得將 S0 PASS 擴張解讀為視覺結果 PASS。
+
+PropertyGrid 所有可編輯數值列可用滑鼠滾輪調整。第一次點選數值列才啟用滾輪，
+再點同一列即取消；切到其他列時原列必須解除，避免一般捲動誤改設定。狀態行為：
+`property wheel {armed|disarmed} setting={name}`。滾輪入口不得另建設定旁路：
+`WM_MOUSEWHEEL → PropertyGridNumericWheelInterceptor → PropertyDescriptor.SetValue
+→ SettingsHub.NotifyExternalChange`，之後必須產生與鍵盤輸入完全相同的 `ui:設定 → setting route`。
+各欄位步進由 `Config/ui-interaction-settings.json` 定義；缺檔時由 `UiInteractionDefaults` 產生完整預設檔。
+欄／列正規值及四個閾值分開設定，操作手感不得寫入 inspection recipe 或每筆 CSV `#CFG`。
+界限仍由 `NumericWheelRule` 的產品規則守門；JSON 步進若為零或負數，載入時回復該欄預設值。
+預設步進：OPS／正規值／閾值 `0.1`；Start／Crop／秒數／GB／Log 小時／光源與 IO 整數 `1`；
+總高度 `1000`；月／日／時產量上限依規模為 `1000/100/10`。
+Start 允許負值，Crop 與亮度允許 `0`；細線濾除限制 `1..50`、亮度 `0..255`、通道 `1..4`、
+IO Port `1..65535`。非數值列不得攔截滾輪，仍由 PropertyGrid 正常捲動畫面。
+
 **⚠ 非 PropertyGrid 的使用者入口（點 label/chart 走 Hub.Set）會被記成 set:（程式來源）**——
 這類入口必須自帶 `ui:` intent 行（如【暫停Mura檢測】【IO暫停】），否則盲測會認錯兇手身份
 （2026-07-07 盲測實例：點 lblIoDoMura 被誤判為程式動作、點 lblIoConn 完全無痕漏抓）。
@@ -1983,23 +2210,153 @@ CapturePolicy
 `⚠ 契約違規：瀑布模式下幀流入 IC 路徑` / `⚠ 契約違規：即時模式下幀流入瀑布路徑`
 （每 view 週期一次）——log 出現此行＝訂閱錯掛/殘留，不用比對即定罪。
 
-### S1 檢測參數（dc_/dd_ 正規值、eb_ 檢出方向、ec_~ef_ 閾值）
+### S1 檢測標準（監控／回顧／報表共用設定）
+
+涵蓋 `dc_`／`dd_` 欄列正規值、`eb_` 檢出方向、`eca_` 欄列曲線判定及
+`ec_`～`ef_` 欄列平均／最大閾值。這些設定不是 Data tab 專用；監控 Live 必須同時生效。
+
+**log-flow**：
 ```
-T1: ui:設定[ec_ErrorValueMeanV]（例）
-（反應：chart 閾值線/曲線坡度更新；Data 曲線重畫走 HandleDataStatsSettingsChanged）
-禁止：**其他任何設定**（IO/光源/儲存/顯示…）不得觸發 Data 曲線 reload+重綁
-      ——違規即「無關設定閃圖」（2026-07-03 修過的家族）。
+T1: ui:設定[{name}]={value}
+T1: setting route {name} owner=DataStats effects=…+LiveInspectionCurves
+T1: live inspection apply setting={name} hm=C/R thresholdC=Mean/Max
+    thresholdR=Mean/Max mode={Mean|Max|Both} direction={Vertical|Horizontal|Both}
+    action={normalization-latest|refresh}
+（eca_ColumnCurveMode）LC row metrics mean={True|False} max={True|False}
+                     RV row metrics mean={True|False} max={True|False}
+                     DT row metrics mean={True|False} max={True|False}
+    ← Mean／Max／Both 必須同時控制監控、回顧、報表的欄列 series 與對應閾值線；
+      顯示平均只留平均虛線、顯示最大只留最大實線、顯示兩者才同時顯示兩條，不可只切欄圖表。
+
+（dc_／dd_ 快速連續改變，停止 80 ms 後只套最後值；不得先清空 Curve）
+Tn: live curve applied setting={name} generation=G hm=C/R
+    colMeanPeak=… colMaxPeak=… rowMeanPeak=… rowMaxPeak=…
+    rowAction={rescale-current|replace-current|none} rowWrite=A->B
+
+（正規值改變即套用目前監控影像，不等待下一幀）
+Tn: live image scale source=adaptive-standard-half captureHm=B currentHm=C/R scale=C,R
+Tn: live pixel-curve probe camN tick=K axis={C|R} captureHm=B currentHm=H sourceGain=G
+    imagePeak=I curveMeanPeak=M curveMaxPeak=X delta=D
+    sourceImageMax=SI sourceCurveMax=SC verdict={match|mismatch}
+    reason={none|quantized-zero|max-delta}
+
+`imagePeak` 是同一 native frame **送入顯示層、尚未經 LOD／調色盤繪製**的完整影像資料最大值，
+不是螢幕截圖像素；最終畫面仍由上機視覺煙測驗收。`quantized-zero` 表示 Curve 最大值非零，但送入監控畫面的 8-bit
+強化圖最大值已是零；即使正規化後差值小，也必須 FAIL，因為後續顯示倍率無法還原已遺失資訊。
+
+（回顧快速連續改值：100 ms settle，只允許最後 generation 完成 Curve 與強化圖）
+Tn: RV normalization queued generation=G setting={dc_|dd_}
+Tn: RV normalization settle generation=G setting={dc_|dd_} hm=C/R
+
+（dc_／dd_ 改變後，下一筆監控列 Curve）
+Tn: live row normalize captureHm=C rowHm=R ratio=C*R
+
+（報表單序號已載入時）
+Tn: DT curve refresh {grabId} reason=setting-{name}
+    column={True|False} row={True|False} source=memory preserveRange=True rangeDelta=Dmm
 ```
+
+`rangeDelta` 是重算前後實讀欄圖 `AxisX`／列圖 `AxisY` 的最大座標差；設定重算必須
+`<= 0.01 mm`。超過即判 FAIL，不能只憑 `preserveRange=True` 宣告成功。
+
+**code-flow 與數值契約**：
+```
+SettingsHub.Changed
+ → OnSettingChanged@AniloxRollForm.cs
+ → SettingImpactClassifier：S1 全部帶 LiveInspectionCurves
+ → ApplyLiveInspectionSettings@AniloxRollForm.Live.cs
+    ├ 閾值／欄曲線模式／方向：保留資料，立即更新線與下一幀 O/X
+    └ 欄／列正規值：保存 raw／neutral Curve，80 ms latest-only 重算欄列顯示；不得清空造成閃白
+       ├ 即時模式：replace-current，只替換目前列 Curve
+       └ 瀑布模式：rescale-current，重算已累積列 Curve，禁止 append 新 band
+
+ProcessImage@AniloxCamera.cs
+ ├ captureHmC 在一輪 Grab 開始後固定；Grab 中改正規值只改 view，不改 native／存檔基準
+ ├ OnLiveCurveData(cam, rawMean, rawMax, frameHmC)
+ │  → Live 顯示欄值 = raw × frameHmC × currentHmC
+ ├ OnLiveRowCurveData(cam, rawMean, rawMax, frameHmC)
+ │  → Live 顯示列值 = raw × frameHmC × currentHmR
+ ├ CheckLiveMura（使用換算後值）＋ pending neutral row
+ │  ├ 即時模式：依 currentHmR 產生目前 Curve
+ │  └ 瀑布模式：append neutral band；正規值變更由 WaterfallRowCurveAccumulator 原地重算 display history
+ └ Hessian C/R neutral half standard map 每幀產生，不受存檔 gate 影響
+    → HessianStandardMapCodec.ComputeAdaptiveByteGain（每幀最大 neutral sample → 255）
+    → HessianStandardMapCodec.FillGray8Expanded(gain=sourceGain) 寫入既有 full-size host buffer
+    → OnDisplayFrame／OnWaterfallFrame 隨幀攜帶 sourceGain（瀑布逐列保存）
+    → LiveDisplayCoordinator.SetEnhanceIntensityScales
+    → ImageDisplayView／WaterfallView／ThumbStrip 共用 GrayIntensity
+    → 實際顯示像素 = adaptive byte × currentHm{C|R}/sourceGain（clamp 0～255）
+    → LivePixelCurveProbe（僅流程驗證模式、每台每秒最多一次）
+       同一 native frame 比較送入顯示層的影像資料最大值與 max Curve 全域最大值；影像為 8-bit、
+       Curve 為 float，因此允許一個灰階階距 `delta <= 1/255` 才可記為 `match`。
+       mean Curve 最大值只留作診斷，不參與相等判定。
+
+Review 正規值變更
+ → ScheduleReviewNormalizationRefresh@AniloxRollForm.Review.cs（100 ms latest-only）
+ → 最後 generation 才 RefreshChartsForSettingsChange＋ApplyReviewEnhance
+ → HessianStandardMapCodec.ToGray8（neutral half map × currentHm）
+
+監控與回顧使用同一個線性增益語意：正規值提高，Curve 與強化圖都同比提高。監控把
+neutral half map 依每幀最大值編成 byte，並保存 `sourceGain`；顯示乘 `current/sourceGain`。
+Curve 的 native 值含 `1/capture`，顯示時乘 `capture*current`；兩者最後都等於
+neutral Hessian × current，且不能先被固定 byte 基準截斷。
+
+`live curve applied` 的 `hm` 必須等於前面最後一筆 `live inspection apply`；快速滾輪造成的
+中間 generation 可以略過，但停止輸入後最後 generation 必須套用。瀑布模式的 row peak 必須量
+本次重算後送往瀑布列圖表的資料，不得因即時模式 cache 為空而假報 0；且
+`rowAction=rescale-current` 時 `rowWrite` 前後必須相同，否則代表把重算結果錯接到曲線尾端。
+`live image scale` 的 source 必須為 `adaptive-standard-half`，C/R scale
+必須分別等於 current HM；每筆 probe 必須帶該幀 `sourceGain`；
+最後 `RV normalization queued` generation 必須有同代 settle。三者分別抓過期 Curve 上畫、
+監控只換模式卻未重繪現有影像，以及回顧每格都啟動重讀或最後值未落地。
+
+Report 單序號設定重畫
+ → RefreshForSettingsChange(name)@MuraProfileChartPresenter.cs
+ → 使用已呈現的 raw Curve＋既有 prefit view 原地重算，不得重新讀 bin／CFG 或重新計算 prefit
+    ├ 欄正規值只重畫欄；列正規值只重畫列
+    └ 閾值／顯示模式只更新其所屬圖表
+```
+
+正規值是顯示增益：目前值加倍，Curve 高度也加倍；不得再出現反比
+`HM_capture / HM_current`。報表重畫時欄 X 與列 Y 的物理座標範圍必須保持不變。
+
+欄與列的 O/X 都遵守同一公式：啟用平均時 `mean > meanThreshold` 才因平均失敗；
+啟用最大時 `max > maxThreshold` 才因最大失敗。不得以平均閾值判斷最大曲線。
+
+**光源替代刺激 Smoke（S1.LightSurrogate）**：流程驗證模式可在 Grab 中切亮度
+`100 ↔ 255`，等待 500 ms 後各取一筆欄／列 peak、當下閾值與 O/X：
+```
+live inspection stimulus brightness=B direction={col|row} mean=M max=X
+threshold=TM/TX mode={Mean|Max|Both} verdict={O|X} source=light-surrogate-not-mura
+```
+自動情境在切到第一個目標亮度前，必須先設定一個不同的哨兵值再切回目標；不得假設
+啟動時保存的亮度一定不同，否則同值設定不會觸發 SettingsHub 變更與測試樣本。
+checker 必須驗證兩個亮度都有欄／列資料、數值在 log 記錄精度（0.0001）內確實改變，
+且 verdict 符合公式；不得另設沒有物理依據的最小變化幅度。
+這只證明「檢測標準接線與計算會對穩定輸入變化作出反應」，**不是正式 Mura 模擬，
+不得拿來宣稱真實瑕疵檢出率或光學準確度**。
+
+自動 IO 擷取情境必須先驗證當前 endpoint/controller，再清除擷取證據，最後才允許第一個
+START High。不得在清除證據後把相同 endpoint 寫回並等待 controller restart；同值設定
+依法不重啟 controller，會造成測試假紅。
+
+禁止：其他任何設定（IO／光源／儲存／一般顯示）不得觸發 Data 曲線 reload+重綁。
+光源亮度只允許 arm S1 測試樣本，不得改寫檢測標準。
 
 ### S2 回顧強化（hd_EnableReviewEnhance）
 ```
 T1: ui:設定[hd_EnableReviewEnhance]
 單序號模式：RV loadGrab begin {當前grabId}
  → RV loadGrab curves=keep source=display {當前grabId}
- → RV pushFrames … chartView=keep → RV loadGrab done
-    禁止：RV prefit／RV curves／curves=load source=bin（同序號只換圖片版本，不重畫 Curve 或視野）
+ → RV pushFrames … chartView=keep
+ → RV variantView keep beforeX=L~R beforeY=T~B afterX=L~R afterY=T~B maxDelta=D
+ → RV loadGrab done
+    判準：D ≤ 0.1 mm；禁止 RV prefit／RV curves／curves=load source=bin／RV mainRange。
+    原圖 `/5` 與 HSM1 `/25` 像素密度不同時，必須保存並還原同一組物理 mm 視野，
+    不得保存像素 zoom/pan，也不得重畫 Curve 或重新 fit。
 時序模式：RV period load {當前時點} images=P/7 proc=True|False cfg=yes|no
- → RV pushFrames … chartView=keep → RV period curves=keep source=display
+ → RV pushFrames … chartView=keep → RV variantView keep … maxDelta=D
+ → RV period curves=keep source=display
     ← 重載目前真正顯示的模式；不得一律假設單序號，也不得重畫 Curve
 ```
 
@@ -2027,13 +2384,40 @@ T1: capture layout applied grab=… timing=stop ops=… start=… speed=N head=H
   即時主畫面、瀑布主畫面、橘色相機框線及欄圖表；縮圖仍顯示各相機完整影像。
 - `HorizontalDisplayCrop.Compute/Apply` 是裁切幾何唯一來源；fit 必須在裁切後寬度上計算，
   不得先 fit 完整寬度再隱藏頭尾。
+- 首幀前空畫布也要立即接受 Crop，允許狀態行為
+  `content=0x0 zoom=... fit=False frames=dynamic`；這只代表尚無影像可 fit，不是裁切失敗。
+  Grab 已開始或畫布已有內容時，`content` 必須為正且可視範圍仍須符合下列量化判準。
 - Live 使用目前 PropertyGrid；Review／Report 單序號使用該筆 CSV `#CFG` 的
   `TrimHead/TrimTail`，使歷史畫面與拍攝布局一致。
 - **資料不變量**：Crop 不得進入 pipeline、相機 frame、Curve bin、圖片、`.acap` 或 CSV 資料列。
   Grab 中 Crop 立即更新主畫面、欄圖表與橘框，但拍攝布局只在 Stop 封存最後值；只有
   A輪速度等延後布局也曾改變時，Stop 才允許一次輕量 repaint。不得重讀檔、
   重跑演算法、重算 Curve 或清除既有瀑布歷史。
+- **量化範圍**：主畫面可視 X 端點與欄圖表 X 端點都必須等於
+  `HorizontalDisplayCrop.Compute` 的可視起點／終點，端點差各不得超過 `0.1 mm`。
+  已放大的視野可以保留，但必須被夾在 Crop 後邊界內；Crop 前後 Curve sample count
+  與 Curve 資料內容必須完全不變。
 - 允許頭尾合計超過內容時保留最少一個顯示像素，不得產生零寬畫布或例外。
+
+### F2.ColumnRange 監控欄圖表座標穩定性
+```
+Tn: LC mainRange viewX=L~R viewY=T~B
+Tn: LC colRange source=view|data target=L~R axis=A~B/view=V1~V2 plot=P1~P2
+```
+- `mainRange` 是主畫面發布的物理視野；`colRange target` 是欄圖表收到的同一份意圖；
+  `axis/view/plot` 則量 MSChart 實際套用後的狀態，禁止只記 managed 預期值造成假綠。
+- 主畫面是 X 視野唯一 owner。Curve 新資料、欄正規值、欄平均／最大閾值及欄列曲線判定模式
+  可以更新資料與 Y 軸，但不得改變欄圖表 X 軸。每筆 `source=data` 必須與相同 target
+  最近一筆 `source=view` 的實際 `view` 端點相差不超過 `0.5 mm`、`plot` 端點相差不超過
+  `0.05%`；資料重畫即使穩定落在另一個範圍也算 FAIL，不能只檢查同組資料是否漂移。
+- `target` 與當下 `mainRange viewX` 的兩端差各不得超過 `0.05 mm`。拖曳、縮放、
+  OPS／Start／Crop 等真的改變主畫面幾何時會形成新的 target 群組，不得跨群組誤判。
+- Runner 情境 `monitor-column-range-stability` 使用 IoSimulator 進行一輪 Grab，在主畫面
+  執行真實滑鼠滾輪、等待至少一輪 Curve 資料刷新，再交替修改正規值與曲線顯示模式；`verify-live-column-range` 與
+  `check_all_flows.py` 的 `LIVE/F2.column-range-stability` 共同判定。
+- `LIVE/F2.column-range-stability` 只判讀 `capture gate open` 到 `StopGrab` 之間的
+  `LC mainRange/colRange`。未 Grab 時，初始化、回顧或報表調參可能刷新隱藏的監控圖表；
+  這些不是使用者可見的監控穩定性證據，必須回報 `NOT COVERED`，不可誤判為失敗。
 
 ### S7 即時機台布局（OPS／Start）
 ```
@@ -2078,7 +2462,7 @@ T1: WF layer raw|column|row->raw|column|row writeRow=N history=preserved   ← �
   避免清空後殘留一條舊來源影像。`ImageCanvas.ApplyLodTile` 是 LOD generation 的最後守門。
   新 Grab Reset 還必須以 `RefreshLod(clearCurrentTile:true)` 立即清除目前可見 tile；一般串流更新維持
   `clearCurrentTile:false`，保留上一 tile 等新內容完成，兩種語意不得混用。首個 `WF band first`
-  的 generation 必須等於該輪 Reset，且 `startRow=0`。
+  的 generation 必須等於該輪 Reset、`startRow=0`、`cams=expected` 且 `reason=complete`。
 - 新配置相機由 `AllocateCamerasAsync(enableEnhance)` 取得同一設定，不能另有預設值。
 
 ### S5 強化熱力圖（hda_EnhanceHeatmap）
@@ -2105,13 +2489,16 @@ T1: RV row …（Review 有資料時）或 RV load/update row（依當前 Review
   `RowCurveDisplayAdapter.ApplyDirection → RowCurveChartHelper.ZeroAtTop` 重畫既有資料/視野。
 - 違規樣本：grab 停止後改 PropertyGrid 上下方向，主監控畫面跟著翻，但 `chartLiveRow`
   仍維持舊方向＝`RowCurveSyncCoordinator` 沒有對最後資料做方向刷新。
+- 方向切換後由最後資料產生的 `LC row rowChart` 是 mapping-only 重畫；不要求同時出現新的
+  `rowCurve present after=mainImage`，但 `dataPhys↔dataChart` 與 view 順序必須立即符合新方向。
 
 **自動校稿（`flow_checks/settings.py`）**：
 - `S0.format`：所有 `ui:設定[]`／`set:[]` 必須同時帶屬性名與新值。
 - `S0.route`：每個設定 intent 下一行必須有同名 `setting route`；並檢查
   `CapturePolicy` 只出現在允許的六個設定，防止無關設定重送相機參數。
 - `S2.review-enhance`：切強化必須依當前回顧模式，以同一 grabId 完成
-  `RV loadGrab begin → done`，或以同一時點完成 `RV period load`；尚無回顧資料則回 `NOT COVERED`。
+  `RV loadGrab begin → pushFrames(chartView=keep) → variantView keep(maxDelta≤0.1mm) → done`，
+  或以同一時點完成 `RV period load`；尚無回顧資料則回 `NOT COVERED`。
 - `S4.live-enhance`：有已配置相機時，切監控強化必須出現相同值且
   `scope=all-cameras waterfallHistory=preserved` 的狀態行；enabled=False 必須是 raw，
   enabled=True 必須是 column 或 row，證明全相機狀態一致且瀑布歷史未被清除。
@@ -2162,26 +2549,51 @@ LoadDataFolder|SyncFromReviewFolderAsync@DataStatisticsPresenter.cs
     └ 一次產生 AvailableTimes／GrabIdsDescending／DetailsByGrabId
  → PopulateAllGrabIdCombos|PopulateAllGrabIdCombosAsync／RefreshStats／YieldPeriodChartPresenter
     └ ComputeGroupedByMonthOfYear|DayOfMonth|HourOfDay（索引 overload，不再掃 CSV）
+ → StartColumnCurvePeakIndexBuild@DataStatisticsPresenter.cs
+    → Start@ReportCurveVerdictIndexCoordinator.cs
+       ├ BuildSummaries@ColumnCurvePeakIndex.cs → partial Project＋UI refresh
+       └ BuildBinFallback@ColumnCurvePeakIndex.cs → final Project＋UI refresh
+           （generation/cancel/root 驗證只在 coordinator；峰值與判定 identity 只在 ReportCurveVerdictIndex）
+ → ApplyCurrentIfNeeded|ApplyVisibleCurves@ReportCurveVerdictPresenter.cs
+    ├ Project@ReportCurveVerdictIndex.cs → Apply@CurvePeakVerdictProjector.cs
+    └ Audit|AuditSelected → DT verdict／DT row verdict 實際 List O/X 證據
 ```
 - **初始載入 SSoT**：同一資料夾＋同一門檻下，序號 List、色卡、年月日圖表必須共用同一份
   `InspectionStatisticsSnapshot`。初始【讀取資料】不得分別呼叫 `LoadAvailableTimes`、
   `LoadGrabIdInfosDescending`、`ScanCsvByDateRange`重複掃磁碟。
-- **Curve／判定一致**：MeanC/MaxC/MeanR/MaxR bin 是 Curve 樣本 SSoT；CSV
-  `MeanPeak/MaxPeak/MaxCMean/MeanRPeak/MaxRPeak`
-  是 capture 當下從同份資料產生的可重建標量索引。改欄正規值／Mean／Max 門檻後，
-  300ms debounce 只依新設定重判 snapshot／List／色卡／年月日圖表，不改寫歷史 CSV、
-  不逐筆重讀 bin。bin 被外部修改時必須重建 CSV 索引；兩者分歧＝資料完整性 FAIL。
+- **Curve／判定一致**：MeanC/MaxC/MeanR/MaxR bin 是 Curve 樣本 SSoT；`_curve_summary/*.mcsf`
+  是同一批合併 Curve 的可重建加速索引。CSV 的 capture-time 峰值只供舊資料 fallback，不能直接決定
+  報表目前畫出的 O/X。初次讀取在背景優先掃 `.mcsf`，缺少時才讀 bin 建立欄／列峰值 index；之後改
+  正規值、Mean／Max 門檻或檢出方向，只用記憶體峰值 index 雙向重判 List／色卡／年月日圖表，
+  不改寫歷史 CSV。Curve 與判定分歧＝DVT FAIL。
+- **判定索引身分**：`ReportCurveVerdictIndex.ReplaceDetails` 切換資料根目錄時必須清空欄／列峰值；
+  同一根目錄重新掃描時只保留仍存在 GrabId 的峰值。不得因兩個資料根目錄含相同 GrabId 而跳過
+  新資料的峰值重建，也不得讓已刪除序號的峰值留在記憶體。
 
 ### D2 明細列表點選
 ```
 T1: ui:【明細列表】→ {grabId}
 T1: DT verdict click {grabId} cam=N mode=mean|max|both mean=M/T enabled=0|1 max=X/T enabled=0|1 result=pass|fail|unknown cause=none|mean|max|both list=pass|fail|unknown source=visible-curve-index|curve-index|missing
+T1: DT row verdict click {grabId} mode=mean|max|both mean=M/T enabled=0|1 max=X/T enabled=0|1 result=pass|fail|unknown cause=none|mean|max|both list=pass|fail|unknown source=visible-curve-index|missing
 T1: DT verdict click done {grabId} cams=N
+T1: DT verdict audit {grabId} trigger=settings|index cam=N mode=mean|max|both mean=M/T enabled=0|1 max=X/T enabled=0|1 result=pass|fail|unknown cause=none|mean|max|both list=pass|fail|unknown source=visible-curve-index|missing
+T1: DT row verdict audit {grabId} trigger=settings|index mode=mean|max|both mean=M/T enabled=0|1 max=X/T enabled=0|1 result=pass|fail|unknown cause=none|mean|max|both list=pass|fail|unknown source=visible-curve-index|missing
+T1: DT verdict audit done {grabId} trigger=settings|index cams=N
 T1: DT curve display {grabId} mode=mean|max|both mean=M/T max=X/T scale=S points=N
+T1: DT row curve display {grabId} mode=mean|max|both mean=M/T max=X/T scale=S points=N
     ← 每次點列逐相機列出實際峰值、當下門檻、啟用狀態、公式結果及 List 畫出的 O/X；
       `DATA/D1.verdict-click` 用同一公式重算，並要求 result=list、相機編號 1..N 完整。
+      DVT 模式下峰值索引完成或設定重判後，`DT verdict audit` 會對目前報表序號執行同一份
+      List 模型稽核；因此自動情境不必依賴滑鼠點擊，也能證明 Mean／Max／Both 切換後 O/X 已同步。
       新資料必須是 `visible-curve-index`：先依 OPS／Start／重疊中線合成最終可見 Curve，
       再依合併器回傳的 owner 相機取峰值；`curve-index` 僅供舊版 Log 相容判讀。
+      索引峰值來源為 raw `.bin/.mcsf`，code-flow 必須是
+       `ReportCurveVerdictIndexCoordinator.Start → ColumnCurvePeakIndex.BuildSummaries → UI partial apply
+       → BuildBinFallback → UI final apply`；generation/cancel 與目前資料根目錄驗證只在 coordinator；結果寫入
+       `ReportCurveVerdictIndex`，再由 `ReportCurveVerdictPresenter → CurvePeakVerdictProjector
+       → ThresholdContext.EvaluateRawColumnCurve`
+      （`captureHm * currentHm`）；不可誤走 CSV／`#CURVE-C` 的 `EvaluateColumn`
+      （`currentHm / captureHm`）。
       `DT curve display` 是 chart 真正畫出的縮點峰值；Mean/Max 縮點都必須保留桶內峰值，
       不得再次平均而藏掉會觸發 O/X 的窄尖峰。
 T1: ui:【報表序號】→ {grabId}          ← 同步行（明細點選經 cbDataId commit，兩行成對＝正常）
@@ -2211,14 +2623,37 @@ T1: DT verdict {grabId} cam=N mode=mean|max|both mean=M/T enabled=0|1 max=X/T en
      ← 報表欄 O/X 量實際上畫的最終可見合併曲線；多幀先合成每台相機 Curve，再與欄圖表共用
        `CurveOverviewMerger + MergeLayout(Midline)` 的 OPS／Start／重疊歸屬。每台相機只檢查 owner
        屬於自己的可見點，被相鄰相機遮掉的峰值不得造成 X。`merged-curve` 僅供舊版 Log 相容判讀。
-       「欄曲線判定」同時控制顯示與判定：
+       「欄列曲線判定」同時控制欄列顯示與判定：
        顯示平均只啟用 Mean、顯示最大只啟用 Max、顯示兩者則兩者任一超標即 X。
        Mean 只對平均閾值、Max 只對最大閾值，
        `cause` 直接標示觸發的閾值，不可因 Max 高於平均線就誤判為 Max 失敗。
      ← `DATA/D1.verdict` 逐行重算 result/cause；把 CurveMax 誤拿去比較平均閾值會直接 FAIL。
+T1: DT verdict index apply=partial gen=G summaries=S pending=P/R cams=C verdicts=V ms=N
+     ← 整份明細清單先以 `_curve_summary` 重判並立即刷新，不可等缺摘要的舊 bin 全部讀完才顯示；
+        `S+P=R`、`C=V`。此時 pending 列暫時顯示 `—`，其餘列必須已出現 O/X。
+T1: DT verdict cache gen=G hits=H/R days=D loadMs=N
+     ← 每日 `curve-peaks.mcpi` 是可重建的顯示後峰值索引；命中時不得再逐筆開啟 `.mcsf`。
+       第一次允許 `H=0` 並建立索引；同一資料第二次讀取應 `H=R`，索引隨日期資料夾一起刪除。
+        `report-verdict-cache-performance` 會先清除固定檔名的可重建索引，再連讀相同 `Captures` 兩次；
+        暖讀必須完整命中、全部完成時間不得慢於冷讀，且首批 O/X 顯示不得超過 1000ms。
+        `report-verdict-warm-first` 不清除索引，只讀一次真實 `Captures`，用來驗證新 Grab 的
+        首次報表顯示：List 建立不得超過 100ms、每日索引載入不得超過 250ms，欄／列 O/X
+        首批與完整套用皆不得超過 500ms；List 與索引的筆數必須相同。這個情境防止用第二次
+        熱讀掩蓋「新資料收尾沒有預先建立索引」的回歸。
+Tn: DT verdict index progress gen=G batch=B cams=C rows=R
+     ← 缺摘要的舊 bin 每完成最多 8 個序號就更新一次 List；不得等全部 pending 完成才一次上畫。
+        progress 只刷新 O/X，不重算範圍 Curve、卡片或年月日統計，避免小批更新反過來阻塞 UI。
 T1: DT verdict index apply=ok gen=G summaries=S bins=B missing=M/R cams=C verdicts=V ms=N
-     ← 整份明細清單以同一套最終可見合併 Curve 重判。先讀 `_curve_summary`，舊資料缺 summary 時在背景
-       批次掃一次 CSV 並合併原始 bin；`S+B+M=R`、`C=V`，完成後 List、卡片與期間統計一起刷新。
+     ← 第二階段只處理 `pending`：背景批次掃一次 CSV 並合併原始 bin；`S+B+M=R`、`C=V`，
+        小批進度刷新 List，完成後再統一刷新卡片與期間統計。摘要階段與 bin 階段共用 generation，
+        過期結果不得上畫。
+（失敗）DT verdict index apply=failed gen=G stage=summaries|bins error=ExceptionType
+     ← 背景索引工作不可靜默失敗；出現即為 `DATA/D1.verdict-index` FAIL。切換資料根目錄、開始新一代
+       索引或關閉程式後，舊 generation 即使稍後完成也不得套用、刷新 List 或改寫目前 O/X。
+T1: DT row verdict {grabId} merged=1 mode=mean|max|both mean=M/T enabled=0|1 max=X/T enabled=0|1 result=pass|fail cause=none|mean|max|both source=visible-merged-curve
+T1: DT row verdict index apply=ok gen=G rows=R verdicts=V enabled=0|1
+     ← 列 O/X 量測實際上畫的合併 RowMean／RowMax Curve；正規值調低或調高都必須以同一 raw peak
+       重新計算，允許 X→O 與 O→X。啟用列檢出時 `R=V`；停用列檢出時 `V=0` 且 List 顯示 `—`。
 T1: DT row curve load {grabId} source=shared storage=summary|bins|memory-summary|memory-bins points=N pitch=Nmm
      ← 單片模式欄／列 Curve 同一刻套用同一份 load result，不得另掃一次路徑
 （快速滾過的舊選取）DT curve stale-drop {grabId}
@@ -2238,8 +2673,11 @@ Tn: DT curve summary {grabId} write=queued|ok|failed|dropped|evicted|skip-incomp
 T1: DT selected {grabId} stats=cache|scan list=keep ms=N
      ← 單片快路：更新七台色卡＋列 O/X 色卡＋欄/列 Curve＋List 反白；`cache`＝從既有明細／全序號索引推導統計，`scan`＝索引找不到該序號時 fallback
 T1: DT stats index rows=N ms=N
-     ← 門檻設定變更使 snapshot 簽章失效時，重建一次全序號 Pass/Fail 索引；
-       初始讀取已由 D1 snapshot 建立，同資料夾＋同閾值後續不得重掃 CSV
+     ← 只有資料根目錄改變或初始 snapshot 不存在時，才允許重建全序號資料索引；
+       正規值、Mean／Max 門檻、顯示模式或檢出方向變更不得使資料索引失效或重掃 CSV
+T1: DT verdict refresh source=peak-index columns=C rows=R
+     ← 設定變更只把目前 ThresholdContext 套到記憶體中的欄／列 raw peak index，雙向重判 O/X；
+       之後刷新 List／色卡／年月日圖表，UI 執行緒不得呼叫 ComputeDetailedByGrabIdRange
 T1: ui:【序號範圍-起始|結束】變更       ← 手動拖範圍 → 期間高亮全滅（Custom）
 T1: DT range policy listMs=33 curveMs=80 settleMs=150 curveMode=monotonic curveSamples=50 curveCacheEntries=2048 curveCacheMB=256
      ← DataRangePreviewCoordinator 初始化一次；目前上機驗綠的排程基準，改值必須同步本契約＋checker並重驗
@@ -2253,11 +2691,18 @@ T1: DT list reload range={start}~{end} rows=N ms=N source=index
 - **單片呈現節流**：ComboBox 選項逐格跟手；統計卡、List 高亮與 Curve 排程以 33ms 固定週期只套最新序號，
   中間序號記 `DT selected coalesced` 後省略，最後停住的序號不得省略。這避免每個滾輪事件都在 UI thread
   重繪七張統計卡與同步寫高密度 Trace。
+  code-flow 固定為 `DataDateGrabIdNavigator → ReportSingleGrabSelectionCoordinator.Schedule
+  → 33ms Tick/ApplyPendingNow → DataStatisticsPresenter.RefreshSelectedGrab`；timer、pending count 與取消只准
+  coordinator 擁有，Presenter 不得再保存第二份節流狀態。
 - **List ownership**：明細 List 屬於範圍結果，不屬於單片序號；`ui:【報表序號】` 後只准 `list=keep`，
   不得出現 `DT list reload`／`GrabDetailListBinder.SetItems`／重設 `VirtualListSize`／欄寬。只有資料夾、範圍、期間、閾值改變才重算 List。
-- **列判定索引**：明細第 8 判定欄固定為「列」；O/X 由同序號所有相機／capture 的
-  `MeanRPeak/MaxRPeak` 一票否決。view-time 公式＝raw row peak × `HM_V_capture/HM_H_current`
-  對當前列門檻。舊 CSV 沒列峰值只能顯示 `—`，不得當 Pass。篩選異常也必納入列 Fail。
+- **列判定索引**：明細第 8 判定欄固定為「列」；O/X 以欄列圖表真正畫出的合併
+  RowMean／RowMax Curve 峰值為 SSoT，不再用每幀 CSV `MeanRPeak/MaxRPeak` 一票否決，避免被
+  對齊／重疊裁掉的峰值造成畫面看不到但 List 判 X。view-time 公式與列圖表相同：raw row peak ×
+  `HM_V_capture × HM_H_current`。缺 `.mcsf` 與 bin 才顯示 `—`，不得當 Pass；篩選異常也納入列 Fail。
+- **檢出方向與底色**：`欄`只判 CAM1～7，列欄為中性 `—`；`列`只判第 8 欄，CAM1～7 為中性
+  `—`；`全部`兩邊各自判定、各自顯示綠／紅。序號欄永遠使用一般背景，列 Fail 不得把整排 CAM
+  染紅，CAM Fail 也不得把列欄染紅。
 - **List 捲動顯示**：資料已全在 `GrabDetailListBinder._visibleDetails`，VirtualMode 不需資料預載；ListView 啟用雙緩衝，選中列只在接近
   可視區上下邊界時以 margin 捲動，反白變更只重畫舊／新兩列，不得每格整窗 `Invalidate()`（跨視窗白閃的根因）。
   欄寬先依內容 fit；工作區縮放後若總欄寬小於可視寬度，剩餘寬度全補到序號欄，避免全寬模式留下白色空欄。
@@ -2398,7 +2843,7 @@ cbDataIdStart|End 手動變更
      │    → Task.Run → LoadRange@InspectionMuraProfileRepository.cs（可取消）
      │       ├ 每日 CSV 簽章相同 → DailyIndex 依 grabId 取候選資料＋拍攝 HM（不重掃 CSV）
      │       └ 簽章改變／首次使用 → 重建該日索引（LRU bounded 25 萬筆／1024 日）
-     │    → 每筆候選以 HM_capture/HM_current 換算（含 MaxCMean 排名）→ 50 Mean／50 Max 彙總
+     │    → 每筆候選以 HM_current/HM_capture 換算（含 MaxCMean 排名）→ 50 Mean／50 Max 彙總
      │    → 回 UI 執行緒；token 有效即 UpdateOverviewChart → DT range preview apply gen=G latest=L
      │       （G≤latest；若 G<latest，下一輪直接接最新；generation 不得倒退或重複）
      └ 重壓 150ms settle timer → DT range settle → RefreshStats(updateRangeCurve:false)（List／色卡最終對帳）
@@ -2417,12 +2862,20 @@ cbDataIdStart|End 手動變更
 
 ### D4 年/月/日期間（lblChartNav 點選）
 ```
-T1: ui:【期間-年|月|日】→ 範圍 {最舊}~{最新}   ← 取 cbDataYield 當前值設範圍 + 該期間綠高亮（互斥）
+T1: ui:【期間-年|月|日】→ 範圍 {最舊}~{最新} expected=N
+    ← 取 cbDataYield 當前值設範圍 + 該期間綠高亮（互斥）；N=該期間理論序號數
+T1: DT list reload range={最舊}~{最新} rows=N ms=N source=index
+T1: DT period list source={Year|Month|Day} range={最舊}~{最新} expected=N indexed=N visible=N ms=N
+    ← indexed=判定索引實際取得筆數；visible=listViewGrabDetail.VirtualListSize；三者必相等
 T1: ui:【期間-年|月|日】→ 取消綁定 保留範圍 {最舊}~{最新}
     ← 範圍模式再點同一 active 期間：轉 Custom、綠高亮熄滅；起訖序號不變且不重算
 T1: ui:【期間-全局】→ 全範圍                    ← 點 groupBoxGrabIdRange
 （active 期間改對應 cbDataYield → 範圍跟著更新；取消綁定或非 active 來源不觸發）
 ```
+
+`DATA/D4.period-list` 依序配對 intent 與 `DT period list`；起訖、理論筆數、索引筆數及
+Virtual List 實際顯示筆數任一不一致即 FAIL。只切換 `cbDataYieldYear/Month/Day` 不算覆蓋
+lblChartNav 點擊；DVT 必須以 `lblChartNavYear/Month/Day` 的 control id 真正點擊三個 Label。
 
 ### D5 良率導航 / Y 軸暫時切換 / 篩選異常
 ```
@@ -2495,9 +2948,9 @@ Tbg acquisition standby ready cam2 tick=T
 ```
 10:37:13.854 T 1 StartGrab（cams=4）
 10:37:13.855 T 1 ApplyMainDisplayMode → ImageCanvas
-T1 capture plan grab=… root=… imageDir=… csv=… archive=….acap assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r preview=1920x1080x3 scale=…
+T1 capture plan grab=… root=… imageDir=… csv=… archive=….acap assets=raw|proc_c|proc_r|hessian_c|hessian_r|mean_c|max_c|mean_r|max_r preview=1920x1080x3 scale=… hessianScale=25
 T1 IO grab request stopCondition=IoSignal stopOnLow=True
-T1 grab stop armed condition=IoSignal limit=Ns configured=10s grace=Gs source=io grab=…
+T1 grab stop armed condition=IoSignal limit=io-low configured=10s grace=unused source=io grab=…
 T1 capture gate open cams=2 warm=True
 10:37:15.170 T31 firstFrame cam1 16384x3000 → ImageDisplayView
 10:37:15.207 T30 firstFrame cam2 16384x3000 → ImageDisplayView
@@ -2559,3 +3012,17 @@ Tbg capture finalize grab=… archive=….acap atlas=3 atlasBytes=… remoteFile
 | 跨Tab | Review→Data 同步、Data→Review 同步 |
 
 驗證中發現 skill 與 code 不一致 → 同步更新對應 skill（契約跟 code 對齊是本 skill 的存在意義）。
+## R1 large-catalog presentation policy
+
+For Review `Read Data`, a large catalog must become useful in this order:
+
+1. `RV repo scan ... enumMs=... archiveIndexMs=... metadataMs=... periodMs=... ms=...`
+2. `DT stats snapshot ...`
+3. `RV combo fill count=N mode=review-first`
+4. latest `RV loadGrab ... done`
+
+The three report selectors are intentionally deferred until the Report tab is opened. Their
+completion is recorded as `DT combo fill ... mode=deferred` followed by
+`DT deferred controls ready count=N ms=M`. Review first-image presentation must not wait for these
+report-only controls. Direct Report `Read Data` still fills all selectors before presenting report
+statistics.

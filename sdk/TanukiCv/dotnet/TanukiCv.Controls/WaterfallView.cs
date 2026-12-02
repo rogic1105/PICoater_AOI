@@ -57,8 +57,11 @@ namespace TanukiCv.Controls
         // _fullW 永遠是未裁切的完整資料寬；Crop 只改 _visibleW/_displaySourceLeftPx。
         // Preserve native pixels per camera. The current layout is composed only when LOD reads.
         private byte[][][][] _cameraLayerChunks;
+        // Per stored row encoding gain. Positive values mean byte=source*gain; zero bypasses scaling.
+        private float[][][] _cameraLayerSourceGains;
         private readonly int[] _historyCameraWidths;
         private WaterfallFrameLayer _displayLayer = WaterfallFrameLayer.Raw;
+        private readonly float[] _layerIntensityScales = { 1f, 1f, 1f };
         private int _fullW;
         private int _visibleW;
         private int _displaySourceLeftPx;
@@ -70,7 +73,7 @@ namespace TanukiCv.Controls
         {
             if (FlowLog == null) return;
             int now = Environment.TickCount;
-            if (now - _lastStateLogMs < 1000) return;
+            if (unchecked((uint)(now - _lastStateLogMs)) < 1000u) return;
             _lastStateLogMs = now;
             FlowLog($"state 占用=0~{_writeRow}/{_totalHeight} 最新內容畫面端={(_flipVertical ? "底" : "頂")}");
         }
@@ -87,6 +90,7 @@ namespace TanukiCv.Controls
         private struct Frame
         {
             public byte[] Raw, Column, Row;
+            public float ColumnSourceGain, RowSourceGain;
             public int W, H;
             public long Tick;
         }
@@ -94,9 +98,11 @@ namespace TanukiCv.Controls
         private readonly List<BufFrame> _preBuffer = new List<BufFrame>(); // 週期學到前緩衝（學到才依 tick 入槽）
         private readonly SortedDictionary<long, Slot> _pending = new SortedDictionary<long, Slot>(); // 開啟槽（依 seq）
         private readonly HashSet<int> _seenCams = new HashSet<int>(); // 曾出過幀的相機
+        private readonly HashSet<int> _expectedCams = new HashSet<int>(); // 本輪擷取預期加入每個 band 的相機
         private readonly long[] _perCamLastTick;     // 各相機上一幀 tick（估週期 + 偵掉幀）
         private readonly long[] _perCamLastWall;     // 各相機上一幀 wall-clock（估週期 wall）
         private readonly long[] _perCamSeq;          // 各相機目前 seq（watermark；初值 -1=尚無幀）
+        private readonly long[] _perCamOriginTick;   // 明確擷取輪中，各相機第一張已准入幀都定義為 seq 0
         private long _periodTicks;                    // 線上估計幀週期（運行最小 tick delta）
         private long _periodWallMs;                   // 線上估計幀週期（運行最小 wall delta，算 stale）
         private long _expectedPeriodTicks;             // Seeded hardware period for first-band grouping after Reset.
@@ -120,6 +126,7 @@ namespace TanukiCv.Controls
         private struct Span
         {
             public byte[] Raw, Column, Row;
+            public float ColumnSourceGain, RowSourceGain;
             public int CameraIndex, Sw, Sh;
         }
         private struct ColumnSample
@@ -182,9 +189,11 @@ namespace TanukiCv.Controls
             _perCamLastTick = new long[_camCount];
             _perCamLastWall = new long[_camCount];
             _perCamSeq = new long[_camCount];
+            _perCamOriginTick = new long[_camCount];
             _cameraWidths = new int[_camCount];
             _historyCameraWidths = new int[_camCount];
             _cameraLayerChunks = CreateCameraLayerChunks();
+            _cameraLayerSourceGains = CreateCameraLayerSourceGains();
             for (int i = 0; i < _camCount; i++) _perCamSeq[i] = -1;
 
             _canvas = new ImageCanvas { Dock = DockStyle.Fill, BackColor = Color.Black };
@@ -354,6 +363,19 @@ namespace TanukiCv.Controls
 
         public WaterfallFrameLayer DisplayLayer => _displayLayer;
 
+        public void SetLayerIntensityScale(WaterfallFrameLayer layer, float scale)
+        {
+            int index = (int)layer;
+            float normalized = scale > 0f ? scale : 1f;
+            lock (_lock)
+            {
+                if (Math.Abs(_layerIntensityScales[index] - normalized) < 0.0001f) return;
+                _layerIntensityScales[index] = normalized;
+            }
+            _lodContentDirty = true;
+            PushLodRefresh();
+        }
+
         /// <summary>切換原圖／欄強化／列強化；保留累積內容、寫頭、tick 對齊與目前視野。</summary>
         public void SetDisplayLayer(WaterfallFrameLayer layer)
         {
@@ -437,10 +459,20 @@ namespace TanukiCv.Controls
         /// 重 grab 時呼叫 → 舊圖清空（符合預期）+ 避免新幀接在舊網格上、兩台重啟相位不一而錯位。</summary>
         public void Reset()
         {
+            Reset(null);
+        }
+
+        /// <summary>
+        /// 重置瀑布並固定本輪預期相機集合。提供集合時，band 不會因固定 grace 到期而把
+        /// 尚在複製影像的相機誤判成缺幀；只有相機真的越過該序號或 stale 才允許補黑。
+        /// </summary>
+        public void Reset(IEnumerable<int> expectedCameraIds)
+        {
             int generation;
             int pendingDropped;
             int queuedDropped;
             bool writerWasRunning;
+            string expectedCameras;
             lock (_lock)
             {
                 pendingDropped = _pending.Count + _preBuffer.Count;
@@ -452,7 +484,21 @@ namespace TanukiCv.Controls
                 _writeRow = 0;
                 _pending.Clear(); _preBuffer.Clear(); _writeQueue.Clear();
                 _seenCams.Clear();
-                for (int i = 0; i < _camCount; i++) { _perCamLastTick[i] = 0; _perCamLastWall[i] = 0; _perCamSeq[i] = -1; }
+                _expectedCams.Clear();
+                if (expectedCameraIds != null)
+                {
+                    foreach (int cameraId in expectedCameraIds)
+                        if (cameraId >= 1 && cameraId <= _camCount)
+                            _expectedCams.Add(cameraId);
+                }
+                expectedCameras = FormatCameraIds(_expectedCams);
+                for (int i = 0; i < _camCount; i++)
+                {
+                    _perCamLastTick[i] = 0;
+                    _perCamLastWall[i] = 0;
+                    _perCamSeq[i] = -1;
+                    _perCamOriginTick[i] = 0;
+                }
                 _periodTicks = _expectedPeriodTicks;
                 _periodWallMs = _expectedPeriodWallMs;
                 _originTick = 0;
@@ -462,7 +508,7 @@ namespace TanukiCv.Controls
                 _clearVisibleTileOnNextRefresh = true;
             }
             FlowLog?.Invoke(
-                $"reset generation={generation} pendingDropped={pendingDropped} " +
+                $"reset generation={generation} expected={expectedCameras} pendingDropped={pendingDropped} " +
                 $"queuedDropped={queuedDropped} writerActive={writerWasRunning} clearTile=True");
             _lodContentDirty = true;
             PushLodRefresh();
@@ -478,6 +524,11 @@ namespace TanukiCv.Controls
         /// </summary>
         public void PushFrameVariants(
             int camId, byte[] raw, byte[] column, byte[] row, int w, int h, long tick)
+            => PushFrameVariants(camId, raw, column, row, w, h, tick, 1f, 1f);
+
+        public void PushFrameVariants(
+            int camId, byte[] raw, byte[] column, byte[] row, int w, int h, long tick,
+            float columnSourceGain, float rowSourceGain)
         {
             if (_disposed || camId < 1 || camId > _camCount || raw == null || w <= 0 || h <= 0) return;
             int n = w * h;
@@ -525,6 +576,8 @@ namespace TanukiCv.Controls
                     Raw = rawCopy,
                     Column = columnCopy,
                     Row = rowCopy,
+                    ColumnSourceGain = columnSourceGain,
+                    RowSourceGain = rowSourceGain,
                     W = w,
                     H = h,
                     Tick = tick
@@ -549,9 +602,25 @@ namespace TanukiCv.Controls
         private void PlaceFrame(int camId, Frame f)
         {
             int ci = camId - 1;
-            long seq = f.Tick > 0 && _periodTicks > 0
-                ? (long)Math.Round((double)(f.Tick - _originTick) / _periodTicks)
-                : (_perCamSeq[ci] < 0 ? 0 : _perCamSeq[ci] + 1); // tick 無效時退回序號 +1
+            long seq;
+            if (f.Tick > 0 && _periodTicks > 0)
+            {
+                if (_expectedCams.Count > 0)
+                {
+                    if (_perCamOriginTick[ci] == 0)
+                        _perCamOriginTick[ci] = f.Tick;
+                    seq = (long)Math.Round(
+                        (double)(f.Tick - _perCamOriginTick[ci]) / _periodTicks);
+                }
+                else
+                {
+                    seq = (long)Math.Round((double)(f.Tick - _originTick) / _periodTicks);
+                }
+            }
+            else
+            {
+                seq = _perCamSeq[ci] < 0 ? 0 : _perCamSeq[ci] + 1;
+            }
             if (seq > _perCamSeq[ci]) _perCamSeq[ci] = seq;
             long now = _clock.ElapsedMilliseconds;
             if (!_pending.TryGetValue(seq, out var slot))
@@ -591,10 +660,15 @@ namespace TanukiCv.Controls
                 {
                     long firstSeq = FirstPendingSeq();
                     var s = _pending[firstSeq];
-                    // complete：每台 seen 相機都在此 seq 或已越過；但啟動期（集合未穩）要等 join grace，
-                    // 讓晚到/剛上線的相機加入同 seq（防 cam1 先到就把 slot flush 成單台、cam2 另開一條＝錯位一格）。
-                    bool complete = _seenCams.Count > 0 && AllSeenInOrPast(s.Seq)
-                                    && (stable || (nowMs - s.FirstWallMs) >= JoinGraceMs);
+                    // App 已提供預期集合時，必須等每台到達或 watermark 證明真掉幀。
+                    // 沒有提供集合的通用 SDK 呼叫者才沿用 seen + join grace 的推測模式。
+                    bool hasExpectedSet = _expectedCams.Count > 0;
+                    bool complete = hasExpectedSet
+                        ? (_logFirstBandAfterReset
+                            ? AllExpectedInSlot(s)
+                            : AllExpectedInOrPast(s.Seq))
+                        : _seenCams.Count > 0 && AllSeenInOrPast(s.Seq)
+                          && (stable || (nowMs - s.FirstWallMs) >= JoinGraceMs);
                     bool isStale = (nowMs - s.FirstWallMs) >= stale;
                     if (!(complete || isStale)) break;
                     s.FlushReason = complete ? "complete" : "stale";
@@ -614,7 +688,27 @@ namespace TanukiCv.Controls
         // 每台 seen 相機：要嘛此 seq 有幀，要嘛已推進過此 seq（_perCamSeq>seq＝它已產出更後面的幀→此格它沒幀=真掉幀）。
         private bool AllSeenInOrPast(long seq)
         {
-            foreach (var c in _seenCams)
+            return AllCamerasInOrPast(_seenCams, seq);
+        }
+
+        private bool AllExpectedInOrPast(long seq)
+        {
+            return AllCamerasInOrPast(_expectedCams, seq);
+        }
+
+        private bool AllExpectedInSlot(Slot slot)
+        {
+            foreach (int cameraId in _expectedCams)
+            {
+                if (!slot.Frames.ContainsKey(cameraId))
+                    return false;
+            }
+            return true;
+        }
+
+        private bool AllCamerasInOrPast(IEnumerable<int> cameras, long seq)
+        {
+            foreach (var c in cameras)
             {
                 if (_pending.TryGetValue(seq, out var s) && s.Frames.ContainsKey(c)) continue;
                 if (_perCamSeq[c - 1] > seq) continue; // 已越過 → 此格該台真掉幀（補黑）
@@ -683,6 +777,8 @@ namespace TanukiCv.Controls
                     Raw = f.Raw,
                     Column = f.Column,
                     Row = f.Row,
+                    ColumnSourceGain = f.ColumnSourceGain,
+                    RowSourceGain = f.RowSourceGain,
                     CameraIndex = i,
                     Sw = f.W,
                     Sh = f.H
@@ -703,7 +799,8 @@ namespace TanukiCv.Controls
                 _logFirstBandAfterReset = false;
                 FlowLog?.Invoke(
                     $"band first generation={_contentGeneration} seq={slot.Seq} " +
-                    $"ticks={minTick}~{maxTick} startRow={bandStart} height={bandH}");
+                    $"cams={FormatCameraIds(slot.Frames.Keys)} expected={FormatCameraIds(_expectedCams)} " +
+                    $"ticks={minTick}~{maxTick} startRow={bandStart} height={bandH} reason={slot.FlushReason}");
             }
             FlowState();   // 狀態快照（每秒一行）：占用/總高+畫面端＝方向可判量
 
@@ -771,6 +868,7 @@ namespace TanukiCv.Controls
                             byte[] existing = chunks[ci];
                             if (existing != null)
                                 Array.Clear(existing, off * width, width);
+                            _cameraLayerSourceGains[layerIndex][cameraIndex][gy] = 0f;
                         }
 
                         foreach (var s in job.Spans)
@@ -786,6 +884,8 @@ namespace TanukiCv.Controls
                                 chunks[ci] = chunk;
                             }
                             Array.Copy(source, y * s.Sw, chunk, off * s.Sw, s.Sw);
+                            _cameraLayerSourceGains[layerIndex][s.CameraIndex][gy] =
+                                GetSpanSourceGain(s, layerIndex);
                         }
                     }
                 }
@@ -862,6 +962,7 @@ namespace TanukiCv.Controls
             {
                 if (_cameraLayerChunks == null || _fullW <= 0) return null;
                 ColumnSample[] samples = BuildColumnSamplesLocked(r.X, rw, dw);
+                float intensityScale = _layerIntensityScales[(int)_displayLayer];
                 outp = new byte[dw * dh]; // 黑底
                 for (int dy = 0; dy < dh; dy++)
                 {
@@ -882,7 +983,10 @@ namespace TanukiCv.Controls
                         if (chunkIndex < 0 || chunkIndex >= chunks.Length) continue;
                         byte[] chunk = chunks[chunkIndex];
                         if (chunk == null) continue;
-                        outp[orow + dx] = chunk[rowOffset * sourceWidth + sample.SourceX];
+                        float sourceGain = _cameraLayerSourceGains[(int)_displayLayer][sample.CameraIndex][sy];
+                        float effectiveScale = sourceGain > 0f ? intensityScale / sourceGain : 1f;
+                        outp[orow + dx] = GrayIntensity.Scale(
+                            chunk[rowOffset * sourceWidth + sample.SourceX], effectiveScale);
                     }
                 }
                 if (_fullMode == WaterfallFullMode.Ring)   // Ring 接縫：寫頭畫亮掃描線 → 一看就知道在循環
@@ -938,6 +1042,28 @@ namespace TanukiCv.Controls
             return layers;
         }
 
+        private static string FormatCameraIds(IEnumerable<int> cameraIds)
+        {
+            if (cameraIds == null) return "none";
+            var values = new List<int>();
+            foreach (int cameraId in cameraIds) values.Add(cameraId);
+            if (values.Count == 0) return "none";
+            values.Sort();
+            return string.Join(",", values);
+        }
+
+        private float[][][] CreateCameraLayerSourceGains()
+        {
+            var layers = new float[3][][];
+            for (int layer = 0; layer < layers.Length; layer++)
+            {
+                layers[layer] = new float[_camCount][];
+                for (int camera = 0; camera < _camCount; camera++)
+                    layers[layer][camera] = new float[_totalHeight];
+            }
+            return layers;
+        }
+
         private void ClearCameraLayerChunksLocked()
         {
             if (_cameraLayerChunks == null) return;
@@ -945,6 +1071,10 @@ namespace TanukiCv.Controls
                 for (int camera = 0; camera < _cameraLayerChunks[layer].Length; camera++)
                     for (int chunk = 0; chunk < _cameraLayerChunks[layer][camera].Length; chunk++)
                         _cameraLayerChunks[layer][camera][chunk] = null;
+            if (_cameraLayerSourceGains != null)
+                for (int layer = 0; layer < _cameraLayerSourceGains.Length; layer++)
+                    for (int camera = 0; camera < _cameraLayerSourceGains[layer].Length; camera++)
+                        Array.Clear(_cameraLayerSourceGains[layer][camera], 0, _totalHeight);
         }
 
         private static byte[] GetSpanSource(Span span, int layerIndex)
@@ -952,6 +1082,15 @@ namespace TanukiCv.Controls
             if (layerIndex == (int)WaterfallFrameLayer.Column) return span.Column ?? span.Raw;
             if (layerIndex == (int)WaterfallFrameLayer.Row) return span.Row ?? span.Raw;
             return span.Raw;
+        }
+
+        private static float GetSpanSourceGain(Span span, int layerIndex)
+        {
+            if (layerIndex == (int)WaterfallFrameLayer.Column)
+                return span.Column != null ? span.ColumnSourceGain : 0f;
+            if (layerIndex == (int)WaterfallFrameLayer.Row)
+                return span.Row != null ? span.RowSourceGain : 0f;
+            return 0f;
         }
 
         private MergeLayout.CamGeom CreateCameraGeometryLocked(int cameraIndex, int sourceWidth)
@@ -1162,7 +1301,7 @@ namespace TanukiCv.Controls
             catch { }
             try { _canvas.DisableLod(); } catch { }
             try { if (_canvas.Parent != null) _canvas.Parent.Controls.Remove(_canvas); _canvas.Dispose(); } catch { }
-            lock (_lock) { _cameraLayerChunks = null; _fullW = 0; _writeRow = 0; _pending.Clear(); _preBuffer.Clear(); _writeQueue.Clear(); }
+            lock (_lock) { _cameraLayerChunks = null; _cameraLayerSourceGains = null; _fullW = 0; _writeRow = 0; _pending.Clear(); _preBuffer.Clear(); _writeQueue.Clear(); }
         }
     }
 }

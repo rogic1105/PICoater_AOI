@@ -200,7 +200,7 @@ namespace AniloxRoll.Monitor.Forms
                 case nameof(InspectionSettings.ed_ErrorValueMaxV):
                 case nameof(InspectionSettings.ee_ErrorValueMeanH):
                 case nameof(InspectionSettings.ef_ErrorValueMaxH):
-                    _dataStatsPresenter?.RefreshMuraProfileForSettingsChange();  // 立即重畫曲線（坡度/閾值線即時回饋）
+                    _dataStatsPresenter?.RefreshMuraProfileForSettingsChange(name); // 記憶體內重算，保留圖表座標
                     ScheduleStatsRefresh();                                      // debounce 重算 Pass/Fail 統計 + 明細
                     break;
             }
@@ -238,6 +238,7 @@ namespace AniloxRoll.Monitor.Forms
                 lbl.Cursor = Cursors.Hand;
                 lbl.Padding = new Padding(6, 2, 6, 2);
                 lbl.TextAlign = ContentAlignment.MiddleCenter;
+                lbl.AccessibleName = lbl.Name;
             }
 
             _dataStatsPresenter.Initialize();
@@ -260,7 +261,20 @@ namespace AniloxRoll.Monitor.Forms
             // Data → Review tab 切換：pending selection 才載圖；既有內容一律補一次可見重繪。
             tabMain.SelectedIndexChanged += async (s, e) =>
             {
-                if (tabMain.SelectedTab != tabPageReview || _suppressTabIntent) return;
+                if (_suppressTabIntent) return;
+                if (tabMain.SelectedTab == tabPageData)
+                {
+                    try
+                    {
+                        await _dataStatsPresenter.EnsureReportGrabIdCombosAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine($"[tabMain -> Data] {ex}");
+                    }
+                    return;
+                }
+                if (tabMain.SelectedTab != tabPageReview) return;
 
                 if (_reviewDirty && _hasPendingDataReviewSelection)
                 {

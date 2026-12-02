@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms.DataVisualization.Charting;
@@ -247,14 +248,15 @@ namespace AniloxRoll.Monitor.UI.Presenters
                     _ctx.Settings.GetCameraOpsUmArray();
                 double[] positions = plan.Config?.CamPos ??
                     _ctx.Settings.GetCameraStartPositionMmArray();
-                int feedScale = Math.Max(
-                    1, (int)Math.Round(
-                        InspectionEngineConfig.DefaultSaveResizeScale *
-                        loaded.PixelScaleRatio));
+                double exactFeedScale =
+                    InspectionEngineConfig.DefaultSaveResizeScale *
+                    loaded.PixelScaleRatio;
+                int feedScale = Math.Max(1, (int)Math.Round(exactFeedScale));
+                double rowPitchCorrection = exactFeedScale / feedScale;
                 StitchedImagesReady?.Invoke(
                     loaded.GrayFrames, loaded.GrayWidths, loaded.GrayHeights,
                     ops, positions, true, true,
-                    feedScale, loaded.PixelScaleRatio);
+                    feedScale, rowPitchCorrection);
                 Core.Services.FlowTrace.Log(
                     $"RV thumbnail done {grabId} total={watch.ElapsedMilliseconds}ms " +
                     $"decode={loaded.DecodeMs}ms images={imageCount} " +
@@ -487,8 +489,24 @@ namespace AniloxRoll.Monitor.UI.Presenters
                 Core.Services.FlowTrace.Log(
                     $"RV loadGrab curves={curveSource} {grabId}");
 
-                ReviewImageData loaded = await Task.Run(() => _imageDataLoader.Load(
-                    plan, camCount, enableProcess, ridgeDir, includeCurves: !preserveCurves));
+                var imageQueueWatch = Stopwatch.StartNew();
+                long imageQueueMs = 0L;
+                long imageLoadMs = 0L;
+                ReviewImageData loaded = await Task.Run(() =>
+                {
+                    imageQueueMs = imageQueueWatch.ElapsedMilliseconds;
+                    var imageLoadWatch = Stopwatch.StartNew();
+                    ReviewImageData result = _imageDataLoader.Load(
+                        plan, camCount, enableProcess, ridgeDir,
+                        includeCurves: !preserveCurves,
+                        standardDisplayGain: ResolveStandardDisplayGain(
+                            enableProcess, ridgeDir));
+                    imageLoadMs = imageLoadWatch.ElapsedMilliseconds;
+                    Core.Services.FlowTrace.Dvt(
+                        $"RV image load worker {grabId} queueMs={imageQueueMs} " +
+                        $"loadMs={imageLoadMs} storage={result.StorageSource}");
+                    return result;
+                });
                 var newImages = loaded.Images;
 
                 // token 閘門：背景載入期間已有更新的選取 → 本結果作廢（不上畫面、不動 chart）
@@ -522,16 +540,41 @@ namespace AniloxRoll.Monitor.UI.Presenters
                 }
                 _ctx.DataStatsPresenter?.SetReviewGroupBoxes(true);
 
+                double exactFeedScale =
+                    InspectionEngineConfig.DefaultSaveResizeScale *
+                    loaded.PixelScaleRatio;
+                int feedScale = Math.Max(1, (int)Math.Round(exactFeedScale));
+                double rowPitchCorrection = exactFeedScale / feedScale;
+                long imageApplyStartMs = swTotal.ElapsedMilliseconds;
                 StitchedImagesReady?.Invoke(
                     loaded.GrayFrames, loaded.GrayWidths, loaded.GrayHeights, opsEff, posEff,
                     isGlobal, keepDisplayedCurves,
-                    InspectionEngineConfig.DefaultSaveResizeScale, 1.0);
+                    feedScale,
+                    rowPitchCorrection);
+                if (enableProcess && loaded.PixelScaleRatio > 1.0)
+                {
+                    string standardAxis = ridgeDir == "r" || ridgeDir == "h" ? "R" : "C";
+                    byte sampleMin;
+                    byte sampleMax;
+                    double sampleMean;
+                    TryMeasureGrayFrames(
+                        loaded.GrayFrames, out sampleMin, out sampleMax, out sampleMean);
+                    Core.Services.FlowTrace.Log(
+                        $"RV hessian standard {grabId} dir={standardAxis} " +
+                        $"gain={ResolveStandardDisplayGain(true, ridgeDir):0.######} " +
+                        $"scale={feedScale} sampleMin={sampleMin} sampleMax={sampleMax} " +
+                        $"sampleMean={sampleMean.ToString("0.000", CultureInfo.InvariantCulture)}");
+                }
 
                 if (!preserveCurves)
                 {
                     _charts.UpdateGlobalRowChart();   // 畫布顯示走 ImageDisplayView（同源）；row 曲線照合併更新
                     UpdateStitchedOverviewChart();
                 }
+
+                Core.Services.FlowTrace.Dvt(
+                    $"RV image load apply {grabId} queueMs={imageQueueMs} " +
+                    $"loadMs={imageLoadMs} applyMs={swTotal.ElapsedMilliseconds - imageApplyStartMs}");
 
                 Trace.WriteLine($"[StitchView] {grabId} proc={enableProcess} | CSV={loaded.ConfigMs}ms | Stitch={loaded.StitchMs}ms | Merge(bg)=0ms | UIapply={swTotal.ElapsedMilliseconds - loaded.ConfigMs - loaded.StitchMs}ms | Total={swTotal.ElapsedMilliseconds}ms");
                 Core.Services.FlowTrace.Log($"RV loadGrab done {grabId}（{swTotal.ElapsedMilliseconds}ms）");
@@ -638,8 +681,12 @@ namespace AniloxRoll.Monitor.UI.Presenters
             int cameraCount, bool enableProcess, string ridgeDirection,
             out ReviewCacheAccess access)
         {
+            float standardDisplayGain = ResolveStandardDisplayGain(
+                enableProcess, ridgeDirection);
             string key = BuildPreparedPlanKey(
-                root, grabId, enableProcess, ridgeDirection);
+                root, grabId, enableProcess, ridgeDirection) + "|" +
+                standardDisplayGain.ToString(
+                    "R", System.Globalization.CultureInfo.InvariantCulture);
             return _thumbnailCache.GetOrLoadAsync(
                 key,
                 () =>
@@ -649,7 +696,8 @@ namespace AniloxRoll.Monitor.UI.Presenters
                     {
                         loaded = _imageDataLoader.Load(
                             plan, cameraCount, enableProcess, ridgeDirection,
-                            includeCurves: false, useThumbnail: true);
+                            includeCurves: false, useThumbnail: true,
+                            standardDisplayGain: standardDisplayGain);
                         var snapshot = new ReviewThumbnailSnapshot
                         {
                             GrayFrames = loaded.GrayFrames,
@@ -686,6 +734,55 @@ namespace AniloxRoll.Monitor.UI.Presenters
             => string.Concat(
                 root ?? "", "|", grabId ?? "", "|",
                 enableProcess ? "1" : "0", "|", ridgeDirection ?? "");
+
+        private float ResolveStandardDisplayGain(bool enableProcess, string ridgeDirection)
+        {
+            if (!enableProcess) return 0f;
+            return ridgeDirection == "r" || ridgeDirection == "h"
+                ? (float)_ctx.Settings.HessianMaxFactorH
+                : (float)_ctx.Settings.HessianMaxFactorV;
+        }
+
+        private static bool TryMeasureGrayFrames(
+            byte[][] frames, out byte minimum, out byte maximum, out double mean)
+        {
+            minimum = byte.MaxValue;
+            maximum = byte.MinValue;
+            mean = 0.0;
+            if (frames == null || frames.Length == 0)
+            {
+                minimum = 0;
+                return false;
+            }
+
+            long sum = 0;
+            long count = 0;
+            for (int frameIndex = 0; frameIndex < frames.Length; frameIndex++)
+            {
+                byte[] frame = frames[frameIndex];
+                if (frame == null || frame.Length == 0) continue;
+
+                int stride = Math.Max(1, frame.Length / 4096);
+                for (int index = 0; index < frame.Length; index += stride)
+                {
+                    byte value = frame[index];
+                    if (value < minimum) minimum = value;
+                    if (value > maximum) maximum = value;
+                    sum += value;
+                    count++;
+                }
+            }
+
+            if (count == 0)
+            {
+                minimum = 0;
+                maximum = 0;
+                return false;
+            }
+
+            mean = (double)sum / count;
+            return true;
+        }
 
         private static void LogImagePlan(
             string grabId, string root, ReviewImageLoadPlan plan)

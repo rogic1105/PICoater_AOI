@@ -14,5 +14,6 @@ namespace IoBridge.Core
         Task<bool[]> ReadDoStatuses();
         Task<bool[]> ReadDiStatuses();
         Task WriteDo(int index, bool value);
+        void Disconnect();
     }
 }

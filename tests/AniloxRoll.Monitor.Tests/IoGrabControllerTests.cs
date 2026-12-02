@@ -107,7 +107,7 @@ namespace AniloxRoll.Monitor.Tests
             Assert.That(_ctrl.CurrentState, Is.EqualTo(IoState.Disconnected));
             Assert.That(_ctrl.IsConnected, Is.False);
             Assert.That(_connectionLog, Does.Not.Contain(true));
-            _mockPlc.Verify(p => p.Dispose(), Times.Once);
+            _mockPlc.Verify(p => p.Disconnect(), Times.Once);
 
             await _ctrl.NotifyGrabStarted();
             await _ctrl.NotifyMuraDetected();
@@ -313,7 +313,7 @@ namespace AniloxRoll.Monitor.Tests
 
             Assert.That(_ctrl.CurrentState, Is.EqualTo(IoState.Disconnected));
             Assert.That(_connectionLog, Does.Not.Contain(true));
-            _mockPlc.Verify(p => p.Dispose(), Times.Once);
+            _mockPlc.Verify(p => p.Disconnect(), Times.Once);
         }
 
         // ── DO 通知 ──

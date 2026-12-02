@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("Functional", "Unit", "Integration", "Dvt", "ReviewReport30k", "PhysicalCamera", "PhysicalCapture", "PhysicalIo", "PhysicalStorage", "PhysicalRecovery", "PhysicalBridgeRecovery", "PhysicalRetention", "PhysicalSoak", "PhysicalCaptureSoak", "Stress", "Soak", "All")]
+    [ValidateSet("Functional", "Unit", "Integration", "Dvt", "VirtualIo", "ReviewReport30k", "PhysicalCamera", "PhysicalInspectionStandards", "PhysicalCapture", "PhysicalIo", "PhysicalStorage", "PhysicalRecovery", "PhysicalBridgeRecovery", "PhysicalRetention", "PhysicalSoak", "PhysicalCaptureSoak", "Stress", "Soak", "All")]
     [string]$Mode = "All",
     [double]$StressMinutes = 120,
     [double]$SoakMinutes = 120,
@@ -54,14 +54,18 @@ $acceptanceCriteria = @{
         "All discovered integration tests pass; 0 failures."
     "DVT Runner self-check" =
         "Launch the exact app, restore changed settings, close cleanly, and finish the checker with exit code 0."
+    "Virtual IO connection recovery" =
+        "The app starts before IoSimulator, completes the Modbus safety handshake when the server appears, detects a graceful server exit, reconnects after the simulator restarts, restores settings, and shuts down cleanly without any START/Grab request."
     "Review and report 30,000-record DVT" =
         "Load exactly 30,000 grab IDs; reload jumps to newest; Review rapid/period navigation, enhancement, direction, heatmap, and display crop preserve data contracts; Report single/range curves, Y-axis toggle, fail filter, cross-tab curve reuse, clean shutdown, and the full checker pass."
     "Physical camera/background smoke" =
-        "Connected cameras become ready; background capture, preview, Grab/Stop, image-before-curve order, cleanup, and the full checker pass."
+        "Connected cameras become ready; background capture, preview, waterfall first-band cameras equal the expected set, Grab/Stop, image-before-curve order, cleanup, and the full checker pass."
+    "Physical inspection-standard smoke" =
+        "With cameras and light connected, brightness 100 and 255 produce measurable column and row responses; live normalization, mean/max thresholds, metric mode, direction, threshold lines, and O/X formulas match the configured inspection standards. This surrogate stimulus does not validate real Mura detection rate."
     "Physical IO capture cycles" =
-        "Three 10-second START High cycles each open the product gate, produce an aligned first set and image-before-curve evidence, drain one tail frame per camera on Low, close cleanly, finalize an archive, and enqueue remote output."
+        "Three 10-second START High cycles each open the product gate, produce an aligned first set, compose a complete waterfall first band, and emit image-before-curve evidence, drain one tail frame per camera on Low, close cleanly, finalize an archive, and enqueue remote output."
     "Physical fixed-stop capture modes" =
-        "Time mode ignores an early START Low and runs 10 seconds from the aligned first set; Height mode ignores an early START Low and stops only after all connected cameras complete 15,000 rows; both finalize archives and remote output."
+        "Time mode ignores an early START Low and runs 10 seconds from the aligned first set; Height mode ignores an early START Low and stops only after all connected cameras complete 15,000 rows; both compose a complete waterfall first band, finalize archives, and enqueue remote output."
     "Physical IO five-minute stability" =
         "Physical IO remains connected and Idle for 5 minutes; controller and shutdown flows complete."
     "Physical storage five-minute stability" =
@@ -75,7 +79,7 @@ $acceptanceCriteria = @{
     "Physical IO and storage soak" =
         "Fixed hardware topology; IO and storage stay green; UI always responds; Private Bytes sustained growth <=256 MB/hour and total delta <=4 GB; handles/GDI/USER/threads stay within guards; clean shutdown."
     "Physical repeated capture soak" =
-        "High 10 seconds / Low 4 seconds for the configured duration; every High produces one request, gate, aligned first set, image-before-curve result, clean gate close, archive, and remote enqueue; storage and light remain green; UI and resource guards pass; clean shutdown."
+        "High 10 seconds / Low 4 seconds for the configured duration; every High produces one request, gate, aligned first set, complete waterfall first band, image-before-curve result, clean gate close, archive, and remote enqueue; storage and light remain green; UI and resource guards pass; clean shutdown."
     "Offline stress tests" =
         "All 9 high-frequency and mock Bridge cases pass for the configured wall-clock budget."
     "Offline endurance tests" =
@@ -569,7 +573,8 @@ function Invoke-DvtScenario {
                     "medianPrivate:{14}MB postExpansionPrivate:{15}MB " +
                     "postExpansionSeconds={16} largestPrivateStepMB={17} " +
                     "cyclic={18} troughDeltaMB={19} troughRateMBPerHour={20} " +
-                    "handles:{21} observer=external") -f
+                    "handles:{21} shutdownSamplesExcluded={22} " +
+                    "observer=external") -f
                     $resourceSamples.Count,
                     $first.PrivateMB, $last.PrivateMB, $maxPrivate,
                     $first.Handles, $last.Handles, $maxHandles,
@@ -579,7 +584,8 @@ function Invoke-DvtScenario {
                     $privateRatePerHour, $medianPrivateRatePerHour,
                     $postExpansionRatePerHour, $postExpansionSeconds,
                     $largestPrivateStep, $resourceTrend.CyclicExpansion,
-                    $cycleTroughDelta, $cycleTroughRate, $handleRatePerHour)
+                    $cycleTroughDelta, $cycleTroughRate, $handleRatePerHour,
+                    $resourceTrend.ExcludedShutdownSamples)
 
                 $privateLeak = $resourceTrend.PrivateLeak
                 $handleRateLeak =
@@ -676,7 +682,7 @@ function Write-CampaignReport {
     [void]$builder.AppendLine()
     [void]$builder.AppendLine("## Not covered by this campaign")
     [void]$builder.AppendLine()
-    if ($Mode -in @("PhysicalCamera", "PhysicalCapture", "PhysicalCaptureSoak", "PhysicalRecovery")) {
+    if ($Mode -in @("PhysicalCamera", "PhysicalInspectionStandards", "PhysicalCapture", "PhysicalCaptureSoak", "PhysicalRecovery")) {
         [void]$builder.AppendLine("- Seven-camera full-load acquisition remains untested; this run covered only the connected cameras.")
         if ($Mode -in @("PhysicalCapture", "PhysicalCaptureSoak", "PhysicalRecovery")) {
             [void]$builder.AppendLine("- Background capture and preview are covered by the separate PhysicalCamera scenario, not this run.")
@@ -784,6 +790,17 @@ if ($Mode -in @("ReviewReport30k", "All")) {
 if ($Mode -eq "PhysicalCamera") {
     $allPassed = (Invoke-DvtScenario "monitor-background-v1" `
         "Physical camera/background smoke" "Physical camera DVT" 900) -and $allPassed
+}
+
+if ($Mode -eq "VirtualIo") {
+    $allPassed = (Invoke-DvtScenario "virtual-io-recovery" `
+        "Virtual IO connection recovery" "Virtual IO DVT" 600) -and $allPassed
+}
+
+if ($Mode -eq "PhysicalInspectionStandards") {
+    $allPassed = (Invoke-DvtScenario "monitor-inspection-standards" `
+        "Physical inspection-standard smoke" `
+        "Physical inspection-standard DVT" 900) -and $allPassed
 }
 
 if ($Mode -eq "PhysicalCapture") {

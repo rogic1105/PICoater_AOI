@@ -30,6 +30,7 @@ namespace AniloxRoll.Monitor.UI.Navigators
         public EventGuard GrabIdNavGuard { get; } = new EventGuard();
         public EventGuard GrabIdCrossGuard { get; } = new EventGuard();
         public GroupBox ActiveStatMode { get; private set; }
+        public GrabIdRangeSource ActiveRangeSource => _rangeSource;
 
         public DataDateGrabIdNavigator(
             DataStatisticsContext ctx,
@@ -123,6 +124,45 @@ namespace AniloxRoll.Monitor.UI.Navigators
                 if (rangeIds.Length > 0)
                 {
                     _ctx.CbGrabIdStart.SelectedIndex = rangeIds.Length - 1;
+                    _ctx.CbGrabIdEnd.SelectedIndex = 0;
+                }
+                UpdateGrabIdNavState();
+            }
+        }
+
+        public void PopulateReviewGrabIdCombo()
+        {
+            using (StatComboGuard.Enter())
+            {
+                object[] ids = BuildGrabIdItems(_getGrabIdInfos());
+                FlowTrace.Log($"RV combo fill count={ids.Length} mode=review-first");
+                ReplaceItems(_ctx.CbReviewGrabId, ids);
+                ReplaceItems(_ctx.CbDataGrabId, Array.Empty<object>());
+                ReplaceItems(_ctx.CbGrabIdStart, Array.Empty<object>());
+                ReplaceItems(_ctx.CbGrabIdEnd, Array.Empty<object>());
+                UpdateGrabIdNavState();
+            }
+        }
+
+        public async Task PopulateReportGrabIdCombosAsync(bool selectDataGrabId = false)
+        {
+            using (StatComboGuard.Enter())
+            {
+                object[] ids = BuildGrabIdItems(_getRangeGrabIdInfos());
+                FlowTrace.Log(
+                    $"DT combo fill count={ids.Length} yieldMs={ComboFillYieldDelayMs} mode=deferred");
+
+                ReplaceItems(_ctx.CbDataGrabId, ids);
+                if (ids.Length > 0)
+                    _ctx.CbDataGrabId.SelectedIndex = selectDataGrabId ? ids.Length - 1 : 0;
+                await Task.Delay(ComboFillYieldDelayMs);
+
+                ReplaceItems(_ctx.CbGrabIdStart, ids);
+                await Task.Delay(ComboFillYieldDelayMs);
+                ReplaceItems(_ctx.CbGrabIdEnd, ids);
+                if (ids.Length > 0)
+                {
+                    _ctx.CbGrabIdStart.SelectedIndex = ids.Length - 1;
                     _ctx.CbGrabIdEnd.SelectedIndex = 0;
                 }
                 UpdateGrabIdNavState();
@@ -387,7 +427,9 @@ namespace AniloxRoll.Monitor.UI.Navigators
                 _ctx.CbGrabIdEnd.SelectedIndex = lo;     // 最新
             }
             _rangeSource = source;
-            FlowTrace.Log($"ui:【期間-{GetPeriodLabel(source)}】→ 範圍 {infos[hi].GrabId}~{infos[lo].GrabId}");
+            FlowTrace.Log(
+                $"ui:【期間-{GetPeriodLabel(source)}】→ 範圍 " +
+                $"{infos[hi].GrabId}~{infos[lo].GrabId} expected={hi - lo + 1}");
             SetActiveStatGroupBox(_ctx.GroupBoxGrabIdRange);   // mode=範圍 + UpdateSourceHighlights
             _refreshStats();
         }

@@ -36,9 +36,14 @@ class DataFlowValidator:
 
         self._check_statistics_snapshot(session, report)
         self._check_column_verdict_index(session, report)
+        self._check_verdict_cache(session, report)
+        self._check_row_verdict_index(session, report)
         self._check_column_verdicts(session, report)
+        self._check_row_verdicts(session, report)
         self._check_column_chart_verdict_alignment(session, report)
+        self._check_row_chart_verdict_alignment(session, report)
         self._check_column_verdict_clicks(session, report)
+        self._check_row_verdict_clicks(session, report)
         self._check_single_selection(session, report)
         self._check_single_curve_policy(session, report)
         self._check_single_curve(session, report)
@@ -52,6 +57,7 @@ class DataFlowValidator:
         self._check_range_debounce(session, report)
         self._check_range_list_preview(session, report)
         self._check_range_preview(session, report)
+        self._check_period_list(session, report)
         self._check_y_scale_toggle(session, report)
         self._check_fail_filter(session, report)
         self._check_ui_stall(session, report)
@@ -60,9 +66,13 @@ class DataFlowValidator:
     def _check_column_verdict_index(
         self, session: FlowSession, report: CheckReport
     ) -> None:
-        pattern = re.compile(
+        complete_pattern = re.compile(
             r"^DT verdict index apply=ok gen=(\d+) summaries=(\d+) bins=(\d+) "
             r"missing=(\d+)/(\d+) cams=(\d+) verdicts=(\d+) ms=(\d+)$"
+        )
+        partial_pattern = re.compile(
+            r"^DT verdict index apply=partial gen=(\d+) summaries=(\d+) "
+            r"pending=(\d+)/(\d+) cams=(\d+) verdicts=(\d+) ms=(\d+)$"
         )
         candidates = [
             line.message for line in session.lines
@@ -77,14 +87,25 @@ class DataFlowValidator:
 
         invalid = []
         for message in candidates:
-            match = pattern.match(message)
-            if not match:
-                invalid.append(message)
+            complete = complete_pattern.match(message)
+            if complete:
+                _, summaries, bins, missing, requested, cameras, verdicts, _ = map(
+                    int, complete.groups()
+                )
+                if summaries + bins + missing != requested or verdicts != cameras:
+                    invalid.append(message)
                 continue
-            _, summaries, bins, missing, requested, cameras, verdicts, _ = map(
-                int, match.groups()
-            )
-            if summaries + bins + missing != requested or verdicts != cameras:
+
+            partial = partial_pattern.match(message)
+            if partial:
+                _, summaries, pending, requested, cameras, verdicts, _ = map(
+                    int, partial.groups()
+                )
+                if summaries + pending != requested or verdicts != cameras:
+                    invalid.append(message)
+                continue
+
+            if not complete and not partial:
                 invalid.append(message)
 
         report.add(
@@ -112,7 +133,15 @@ class DataFlowValidator:
         candidates = [
             line.message for line in session.lines
             if line.message.startswith("DT verdict ")
-            and not line.message.startswith(("DT verdict index ", "DT verdict click "))
+            and not line.message.startswith(
+                (
+                    "DT verdict index ",
+                    "DT verdict click ",
+                    "DT verdict audit ",
+                    "DT verdict cache ",
+                    "DT verdict refresh ",
+                )
+            )
         ]
         if not candidates:
             report.add(
@@ -164,6 +193,141 @@ class DataFlowValidator:
             f"max:{causes['max']}/both:{causes['both']} invalid={len(invalid)}"
             + (f" first={invalid[0]}" if invalid else ""),
         )
+
+    def _check_verdict_cache(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        pattern = re.compile(
+            r"^DT verdict cache gen=(\d+) hits=(\d+)/(\d+) "
+            r"days=(\d+) loadMs=(\d+)$"
+        )
+        candidates = [
+            line.message for line in session.lines
+            if line.message.startswith("DT verdict cache ")
+        ]
+        if not candidates:
+            report.add(
+                self.domain, "D1.verdict-cache", CheckStatus.NOT_COVERED,
+                "No daily curve peak cache evidence",
+            )
+            return
+
+        invalid = []
+        warm_runs = 0
+        for message in candidates:
+            match = pattern.match(message)
+            if not match:
+                invalid.append(message)
+                continue
+            _, hits, requested, days, _ = map(int, match.groups())
+            if hits > requested or (hits > 0 and days == 0):
+                invalid.append(message)
+            if requested > 0 and hits == requested:
+                warm_runs += 1
+        report.add(
+            self.domain,
+            "D1.verdict-cache",
+            CheckStatus.PASS if not invalid else CheckStatus.FAIL,
+            f"runs={len(candidates)} warm={warm_runs} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
+        )
+
+    def _check_row_verdict_index(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        pattern = re.compile(
+            r"^DT row verdict index apply=(?:partial|ok) gen=(\d+) rows=(\d+) "
+            r"verdicts=(\d+) enabled=([01])$"
+        )
+        candidates = [
+            line.message for line in session.lines
+            if line.message.startswith("DT row verdict index apply=")
+        ]
+        if not candidates:
+            report.add(
+                self.domain, "D1.row-verdict-index", CheckStatus.NOT_COVERED,
+                "No full-list row verdict index evidence",
+            )
+            return
+
+        invalid = []
+        for message in candidates:
+            match = pattern.match(message)
+            if not match:
+                invalid.append(message)
+                continue
+            _, rows, verdicts, enabled = map(int, match.groups())
+            if verdicts != (rows if enabled else 0):
+                invalid.append(message)
+        report.add(
+            self.domain, "D1.row-verdict-index",
+            CheckStatus.PASS if not invalid else CheckStatus.FAIL,
+            f"runs={len(candidates)} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
+        )
+
+    def _check_row_verdicts(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        pattern = re.compile(
+            r"^DT row verdict (?P<grab>\d{6}-\d{6}) merged=1 "
+            r"mode=(?P<mode>mean|max|both) "
+            r"mean=(?P<mean>\d+(?:\.\d+)?)/(?P<mean_threshold>\d+(?:\.\d+)?) "
+            r"enabled=(?P<mean_enabled>[01]) "
+            r"max=(?P<max>\d+(?:\.\d+)?)/(?P<max_threshold>\d+(?:\.\d+)?) "
+            r"enabled=(?P<max_enabled>[01]) "
+            r"result=(?P<result>pass|fail) "
+            r"cause=(?P<cause>none|mean|max|both) "
+            r"source=visible-merged-curve$"
+        )
+        candidates = [
+            line.message for line in session.lines
+            if line.message.startswith("DT row verdict ")
+            and not line.message.startswith(
+                ("DT row verdict index ", "DT row verdict click ",
+                 "DT row verdict audit "))
+        ]
+        if not candidates:
+            report.add(
+                self.domain, "D1.row-verdict", CheckStatus.NOT_COVERED,
+                "No selected merged-row verdict evidence",
+            )
+            return
+        invalid = [
+            message for message in candidates
+            if not self._verdict_message_is_valid(pattern.match(message))
+        ]
+        report.add(
+            self.domain, "D1.row-verdict",
+            CheckStatus.PASS if not invalid else CheckStatus.FAIL,
+            f"rows={len(candidates)} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
+        )
+
+    @staticmethod
+    def _verdict_message_is_valid(match) -> bool:
+        if not match:
+            return False
+        mode = match.group("mode")
+        mean_enabled = match.group("mean_enabled") == "1"
+        max_enabled = match.group("max_enabled") == "1"
+        expected_flags = {
+            "mean": (True, False),
+            "max": (False, True),
+            "both": (True, True),
+        }[mode]
+        mean_failed = mean_enabled and float(match.group("mean")) > float(
+            match.group("mean_threshold"))
+        max_failed = max_enabled and float(match.group("max")) > float(
+            match.group("max_threshold"))
+        expected_cause = (
+            "both" if mean_failed and max_failed else
+            "mean" if mean_failed else "max" if max_failed else "none"
+        )
+        expected_result = "fail" if mean_failed or max_failed else "pass"
+        return ((mean_enabled, max_enabled) == expected_flags and
+                match.group("cause") == expected_cause and
+                match.group("result") == expected_result)
 
     def _check_column_chart_verdict_alignment(
         self, session: FlowSession, report: CheckReport
@@ -235,7 +399,8 @@ class DataFlowValidator:
         self, session: FlowSession, report: CheckReport
     ) -> None:
         row_pattern = re.compile(
-            r"^DT verdict click (?P<grab>\d{6}-\d{6}) cam=(?P<cam>\d+) "
+            r"^DT verdict (?P<kind>click|audit) (?P<grab>\d{6}-\d{6}) "
+            r"(?:trigger=(?P<trigger>settings|index) )?cam=(?P<cam>\d+) "
             r"mode=(?P<mode>mean|max|both) "
             r"mean=(?P<mean>nan|\d+(?:\.\d+)?)/(?P<mean_threshold>\d+(?:\.\d+)?) "
             r"enabled=(?P<mean_enabled>[01]) "
@@ -247,11 +412,12 @@ class DataFlowValidator:
             r"source=(?P<source>visible-curve-index|curve-index|missing)$"
         )
         done_pattern = re.compile(
-            r"^DT verdict click done (?P<grab>\d{6}-\d{6}) cams=(?P<cams>\d+)$"
+            r"^DT verdict (?P<kind>click|audit) done (?P<grab>\d{6}-\d{6}) "
+            r"(?:trigger=(?P<trigger>settings|index) )?cams=(?P<cams>\d+)$"
         )
         candidates = [
             line.message for line in session.lines
-            if line.message.startswith("DT verdict click ")
+            if line.message.startswith(("DT verdict click ", "DT verdict audit "))
         ]
         if not candidates:
             report.add(
@@ -335,6 +501,133 @@ class DataFlowValidator:
             "D1.verdict-click",
             CheckStatus.PASS if not invalid else CheckStatus.FAIL,
             f"runs={runs} rows={rows} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
+        )
+
+    def _check_row_chart_verdict_alignment(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        display_pattern = re.compile(
+            r"^DT row curve display (?P<grab>\d{6}-\d{6}) "
+            r"mode=(?P<mode>mean|max|both) "
+            r"mean=(?P<mean>\d+(?:\.\d+)?)/\d+(?:\.\d+)? "
+            r"max=(?P<max>\d+(?:\.\d+)?)/\d+(?:\.\d+)? "
+            r"scale=\d+(?:\.\d+)? points=\d+$"
+        )
+        verdict_pattern = re.compile(
+            r"^DT row verdict (?P<grab>\d{6}-\d{6}) merged=1 "
+            r"mode=(?P<mode>mean|max|both) "
+            r"mean=(?P<mean>\d+(?:\.\d+)?)/\d+(?:\.\d+)? enabled=[01] "
+            r"max=(?P<max>\d+(?:\.\d+)?)/\d+(?:\.\d+)? enabled=[01] "
+        )
+        messages = [line.message for line in session.lines]
+        display_indices = [
+            index for index, message in enumerate(messages)
+            if message.startswith("DT row curve display ")
+        ]
+        invalid = []
+        compared = 0
+        for position, start in enumerate(display_indices):
+            end = (display_indices[position + 1]
+                   if position + 1 < len(display_indices) else len(messages))
+            display = display_pattern.match(messages[start])
+            if not display:
+                invalid.append(messages[start])
+                continue
+            verdict = None
+            for message in messages[start + 1:end]:
+                candidate = verdict_pattern.match(message)
+                if (candidate and
+                        candidate.group("grab") == display.group("grab")):
+                    verdict = candidate
+                    break
+            if verdict is None:
+                continue
+
+            compared += 1
+            if (display.group("mode") != verdict.group("mode") or
+                    abs(float(display.group("mean")) -
+                        float(verdict.group("mean"))) > 0.0002 or
+                    abs(float(display.group("max")) -
+                        float(verdict.group("max"))) > 0.0002):
+                invalid.append(display.group("grab"))
+        status = CheckStatus.PASS if compared > 0 and not invalid else (
+            CheckStatus.NOT_COVERED if compared == 0 and not invalid
+            else CheckStatus.FAIL
+        )
+        report.add(
+            self.domain, "D1.row-chart-verdict", status,
+            f"compared={compared} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
+        )
+
+    def _check_row_verdict_clicks(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        pattern = re.compile(
+            r"^DT row verdict (?P<kind>click|audit) (?P<grab>\d{6}-\d{6}) "
+            r"(?:trigger=(?P<trigger>settings|index) )?"
+            r"mode=(?P<mode>mean|max|both) "
+            r"mean=(?P<mean>nan|\d+(?:\.\d+)?)/(?P<mean_threshold>\d+(?:\.\d+)?) "
+            r"enabled=(?P<mean_enabled>[01]) "
+            r"max=(?P<max>nan|\d+(?:\.\d+)?)/(?P<max_threshold>\d+(?:\.\d+)?) "
+            r"enabled=(?P<max_enabled>[01]) "
+            r"result=(?P<result>pass|fail|unknown) "
+            r"cause=(?P<cause>none|mean|max|both) "
+            r"list=(?P<list>pass|fail|unknown) "
+            r"source=(?P<source>visible-curve-index|missing)$"
+        )
+        candidates = [
+            line.message for line in session.lines
+            if line.message.startswith(
+                ("DT row verdict click ", "DT row verdict audit ")
+            )
+        ]
+        if not candidates:
+            report.add(
+                self.domain, "D1.row-verdict-click", CheckStatus.NOT_COVERED,
+                "No report-list row verdict audit evidence",
+            )
+            return
+        invalid = []
+        for message in candidates:
+            match = pattern.match(message)
+            if not match:
+                invalid.append(message)
+                continue
+            mean = match.group("mean")
+            maximum = match.group("max")
+            mean_enabled = match.group("mean_enabled") == "1"
+            max_enabled = match.group("max_enabled") == "1"
+            flags = {
+                "mean": (True, False),
+                "max": (False, True),
+                "both": (True, True),
+            }[match.group("mode")]
+            mean_failed = (mean_enabled and mean != "nan" and
+                           float(mean) > float(match.group("mean_threshold")))
+            max_failed = (max_enabled and maximum != "nan" and
+                          float(maximum) > float(match.group("max_threshold")))
+            has_data = ((mean_enabled and mean != "nan") or
+                        (max_enabled and maximum != "nan"))
+            expected_result = (
+                "unknown" if not has_data else
+                "fail" if mean_failed or max_failed else "pass"
+            )
+            expected_cause = (
+                "both" if mean_failed and max_failed else
+                "mean" if mean_failed else "max" if max_failed else "none"
+            )
+            if ((mean_enabled, max_enabled) != flags or
+                    match.group("result") != expected_result or
+                    match.group("cause") != expected_cause or
+                    (expected_result != "unknown" and
+                     match.group("list") != expected_result)):
+                invalid.append(message)
+        report.add(
+            self.domain, "D1.row-verdict-click",
+            CheckStatus.PASS if not invalid else CheckStatus.FAIL,
+            f"rows={len(candidates)} invalid={len(invalid)}"
             + (f" first={invalid[0]}" if invalid else ""),
         )
 
@@ -668,6 +961,7 @@ class DataFlowValidator:
         report_prefit_ordering_failures = []
         active = None
         lod_pattern = re.compile(r"^RV lodRebind merge (\d+)x(\d+)")
+        push_pattern = re.compile(r"^RV pushFrames .*feedScale=(\d+),")
         paint_pattern = re.compile(
             r"^RV prefitPaint (\d{6}-\d{6}) chart=(col|row) after=\d+ms "
         )
@@ -777,6 +1071,7 @@ class DataFlowValidator:
                     "prefit": None,
                     "lod": None,
                     "push": None,
+                    "feed_scale": None,
                     "visible": None,
                     "paints": {},
                     "apply": None,
@@ -824,14 +1119,19 @@ class DataFlowValidator:
             match = lod_pattern.match(line.message)
             if active and match and active["lod"] is None:
                 active["lod"] = (index, int(match.group(1)), int(match.group(2)))
-            if active and line.message.startswith("RV pushFrames ") and active["push"] is None:
+            push_match = push_pattern.match(line.message)
+            if active and push_match and active["push"] is None:
                 active["push"] = index
+                active["feed_scale"] = int(push_match.group(1))
                 active["push_keep"] = "chartView=keep" in line.message
             if line.message.startswith(("RV loadGrab done ", "RV loadGrab stale-drop ")):
                 completed = line.message.startswith("RV loadGrab done ")
                 if active and active["lod"]:
                     lod_index, width, height = active["lod"]
-                    actual.append((active["id"], width, height))
+                    actual.append((
+                        active["id"], width, height,
+                        active["feed_scale"] or 5,
+                    ))
                 if active and completed and (active["lod"] or active["push"]):
                     image_variant_only = active["keep_curves"] and active["push_keep"]
                     if image_variant_only:
@@ -910,11 +1210,34 @@ class DataFlowValidator:
                     report_chart_drifts.append(f"{final_intent_id}:{chart}")
 
         predicted = {item_id: (width, height) for _, item_id, width, height in fits}
-        mismatches = [
-            f"{item_id}:{predicted[item_id][0]}x{predicted[item_id][1]}!={width}x{height}"
-            for item_id, width, height in actual
-            if item_id in predicted and predicted[item_id] != (width, height)
-        ]
+        mismatches = []
+        for item_id, width, height, feed_scale in actual:
+            if item_id not in predicted:
+                continue
+            predicted_width, predicted_height = predicted[item_id]
+            # Prefit dimensions are based on the normal /5 archive image. A thumbnail or
+            # Hessian standard map may use another pixel density, but its physical extent
+            # must remain identical after applying the published feedScale.
+            predicted_physical_width = predicted_width * 5
+            predicted_physical_height = predicted_height * 5
+            actual_physical_width = width * feed_scale
+            actual_physical_height = height * feed_scale
+            if feed_scale == 5:
+                same_physical_size = (
+                    predicted_width == width and predicted_height == height
+                )
+            else:
+                same_physical_size = (
+                    abs(predicted_physical_width - actual_physical_width)
+                    <= max(1, predicted_physical_width) * 0.005
+                    and abs(predicted_physical_height - actual_physical_height)
+                    <= max(1, predicted_physical_height) * 0.005
+                )
+            if not same_physical_size:
+                mismatches.append(
+                    f"{item_id}:{predicted_width}x{predicted_height}@5"
+                    f"!={width}x{height}@{feed_scale}"
+                )
         review_edges_ok = not fits or (has_main_range_edges and has_chart_range_edges)
         ok = (
             not invalid and not invalid_report_fits and final_ok and not mismatches
@@ -1061,6 +1384,13 @@ class DataFlowValidator:
             if message.startswith("ui:"):
                 last_intent = message
                 last_intent_time = line.elapsed
+            elif message.startswith("DT verdict refresh source=peak-index"):
+                # A threshold/mode change legitimately reprojects the complete
+                # in-memory verdict index and then redraws the List.  It can
+                # finish after a newer single-selection intent, so this
+                # explicit cause supersedes that intent for list ownership.
+                last_intent = message
+                last_intent_time = line.elapsed
             elif message.startswith("DT list reload"):
                 reloads += 1
                 if (
@@ -1116,6 +1446,74 @@ class DataFlowValidator:
             CheckStatus.PASS if not fallbacks else CheckStatus.FAIL,
             f"fallbacks={len(fallbacks)}"
             + (f" first={fallbacks[0].timestamp} {fallbacks[0].message}" if fallbacks else ""),
+        )
+
+    def _check_period_list(self, session: FlowSession, report: CheckReport) -> None:
+        intent_pattern = re.compile(
+            r"^ui:【期間-(年|月|日)】→ 範圍 "
+            r"(\d{6}-\d{6})~(\d{6}-\d{6}) expected=(\d+)$"
+        )
+        list_pattern = re.compile(
+            r"^DT period list source=(Year|Month|Day) "
+            r"range=(\d{6}-\d{6})~(\d{6}-\d{6}) "
+            r"expected=(\d+) indexed=(\d+) visible=(\d+) ms=(\d+)$"
+        )
+        source_names = {"年": "Year", "月": "Month", "日": "Day"}
+        pending = []
+        invalid = []
+        verified = 0
+
+        for line in session.lines:
+            intent = intent_pattern.match(line.message)
+            if intent:
+                pending.append(
+                    (source_names[intent.group(1)], intent.group(2),
+                     intent.group(3), int(intent.group(4)))
+                )
+                continue
+
+            actual = list_pattern.match(line.message)
+            if not actual:
+                continue
+            source = actual.group(1)
+            match_index = next(
+                (index for index, item in enumerate(pending)
+                 if item[0] == source),
+                -1,
+            )
+            if match_index < 0:
+                invalid.append("missing-intent: " + line.message)
+                continue
+            expected = pending.pop(match_index)
+            values = (
+                source,
+                actual.group(2),
+                actual.group(3),
+                int(actual.group(4)),
+            )
+            indexed = int(actual.group(5))
+            visible = int(actual.group(6))
+            if values != expected or indexed != expected[3] or visible != expected[3]:
+                invalid.append(line.message)
+                continue
+            verified += 1
+
+        if not pending and verified == 0 and not invalid:
+            report.add(
+                self.domain, "D4.period-list", CheckStatus.NOT_COVERED,
+                "未點選年／月／日期間標籤",
+            )
+            return
+        invalid.extend(
+            "missing-list: " + source + " " + start + "~" + end
+            for source, start, end, _ in pending
+        )
+        report.add(
+            self.domain,
+            "D4.period-list",
+            CheckStatus.PASS if not invalid else CheckStatus.FAIL,
+            f"verified={verified} invalid={len(invalid)}"
+            + (f" first={invalid[0]}" if invalid else ""),
         )
 
     def _check_range_debounce(self, session: FlowSession, report: CheckReport) -> None:

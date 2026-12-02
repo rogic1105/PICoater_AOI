@@ -69,15 +69,17 @@ namespace AniloxRoll.Monitor.Forms
         // Global merge 用：快取各相機 row curve 資料，合併後更新圖表
         private readonly Dictionary<int, float[]> _liveRowMeanCache = new Dictionary<int, float[]>();
         private readonly Dictionary<int, float[]> _liveRowMaxCache  = new Dictionary<int, float[]>();
+        private readonly Dictionary<int, float[]> _liveRowRawMean = new Dictionary<int, float[]>();
+        private readonly Dictionary<int, float[]> _liveRowRawMax = new Dictionary<int, float[]>();
+        private readonly Dictionary<int, float> _liveRowCaptureHm = new Dictionary<int, float>();
         private readonly object _pendingLiveRowCurveLock = new object();
-        private readonly Dictionary<int, float[]> _pendingLiveRowMean = new Dictionary<int, float[]>();
-        private readonly Dictionary<int, float[]> _pendingLiveRowMax = new Dictionary<int, float[]>();
+        private readonly Dictionary<int, float[]> _pendingLiveRowNeutralMean = new Dictionary<int, float[]>();
+        private readonly Dictionary<int, float[]> _pendingLiveRowNeutralMax = new Dictionary<int, float[]>();
         private int _liveRowPresentationCameraCount;
         private readonly Dictionary<int, float[]> _waterfallRowMeanPending = new Dictionary<int, float[]>();
         private readonly Dictionary<int, float[]> _waterfallRowMaxPending  = new Dictionary<int, float[]>();
-        private float[] _waterfallRowMean;
-        private float[] _waterfallRowMax;
-        private int _waterfallRowWrite;
+        private readonly WaterfallRowCurveAccumulator _waterfallRowCurves =
+            new WaterfallRowCurveAccumulator();
         private ProportionalScaler _scaler;
         private MainWorkspaceLayoutController _workspaceLayout;
         private bool _syncingCanvasOverlayMode;
@@ -110,6 +112,13 @@ namespace AniloxRoll.Monitor.Forms
         private LiveTelemetryPresenter _telemetryPresenter;
         private System.Windows.Forms.Timer _telemetryTimer;
         private System.Windows.Forms.Timer _liveOverviewTimer;
+        private System.Windows.Forms.Timer _liveNormalizationTimer;
+        private string _pendingLiveNormalizationSetting;
+        private int _liveNormalizationGeneration;
+        private System.Windows.Forms.Timer _reviewNormalizationTimer;
+        private string _pendingReviewNormalizationSetting;
+        private int _reviewNormalizationGeneration;
+        private bool _reviewNormalizationApplying;
 
         // --- Resource Monitor ---
         private ListViewItem _resMonRawSize, _resMonGpuTime, _resMonSaveSize;
@@ -120,6 +129,7 @@ namespace AniloxRoll.Monitor.Forms
         private InspectionLogService _inspectionLogService;
         private string _currentGrabId;
         private DateTime _currentGrabCaptureDate;
+        private bool _captureStartCommitted;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CaptureLayoutSnapshot>
             _captureLayouts =
                 new System.Collections.Concurrent.ConcurrentDictionary<string, CaptureLayoutSnapshot>(
@@ -186,6 +196,9 @@ namespace AniloxRoll.Monitor.Forms
         // --- Live 全覽圖：每台相機最新曲線快取 ---
         private readonly float[][] _liveCurveMean = new float[CameraCount][];
         private readonly float[][] _liveCurveMax  = new float[CameraCount][];
+        private readonly float[][] _liveCurveRawMean = new float[CameraCount][];
+        private readonly float[][] _liveCurveRawMax = new float[CameraCount][];
+        private readonly float[] _liveCurveCaptureHm = new float[CameraCount];
         private volatile bool _liveOverviewDirty;
         private bool _isIoSuspended;
         private bool _shutdownInProgress;
@@ -215,6 +228,8 @@ namespace AniloxRoll.Monitor.Forms
             try { _captureStopCoordinator?.Dispose(); _captureStopCoordinator = null; } catch { }
             try { _telemetryTimer?.Stop(); } catch { }
             try { _liveOverviewTimer?.Stop(); } catch { }
+            try { _liveNormalizationTimer?.Stop(); _liveNormalizationTimer?.Dispose(); _liveNormalizationTimer = null; } catch { }
+            try { _reviewNormalizationTimer?.Stop(); _reviewNormalizationTimer?.Dispose(); _reviewNormalizationTimer = null; } catch { }
             try { _statsRefreshDebouncer?.Stop(); _statsRefreshDebouncer?.Dispose(); _statsRefreshDebouncer = null; } catch { }  // H3 + round-2 H3 補 Dispose
             try { _reviewLoadDebounce?.Stop(); _reviewLoadDebounce?.Dispose(); _reviewLoadDebounce = null; } catch { }  // 回顧序號載入 debounce
             try { _dataStatsPresenter?.Dispose(); } catch { }  // 報表範圍選擇 debounce
@@ -248,6 +263,7 @@ namespace AniloxRoll.Monitor.Forms
 
         private async Task ReleaseRuntimeResourcesAsync()
         {
+            Task lightShutdownTask = ShutdownLightControllerAsync();
             await ShutdownIoControllerAsync();
 
             try { FreePrecomputedColMeanBuffers(); }
@@ -268,8 +284,7 @@ namespace AniloxRoll.Monitor.Forms
             }
 
             try { _inspectionService?.Dispose(); } catch { }
-            try { _lightConnectionCoordinator?.Dispose(); } catch { }
-            _lightConnectionCoordinator = null;
+            await lightShutdownTask;
             try { _storageHealthCoordinator?.Dispose(); } catch { }
             _storageHealthCoordinator = null;
             try { _storageHeartbeatService?.Dispose(); } catch { }
@@ -280,6 +295,51 @@ namespace AniloxRoll.Monitor.Forms
             _retentionService = null;
             try { _remoteCopyService?.Dispose(); } catch { }
             _remoteCopyService = null;
+        }
+
+        private async Task ShutdownLightControllerAsync()
+        {
+            LightConnectionCoordinator coordinator = _lightConnectionCoordinator;
+            if (coordinator == null)
+            {
+                FlowTrace.Log("shutdown light off result=not-configured");
+                return;
+            }
+
+            LightShutdownResult result;
+            try
+            {
+                result = await Task.Run(() => coordinator.Shutdown());
+            }
+            catch (Exception ex)
+            {
+                result = LightShutdownResult.Failed;
+                Trace.TraceWarning(
+                    $"[Shutdown.Light] {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                if (ReferenceEquals(_lightConnectionCoordinator, coordinator))
+                    _lightConnectionCoordinator = null;
+            }
+
+            string outcome;
+            switch (result)
+            {
+                case LightShutdownResult.Sent:
+                    outcome = "sent";
+                    break;
+                case LightShutdownResult.NotConnected:
+                    outcome = "not-connected";
+                    break;
+                case LightShutdownResult.AlreadyDisposed:
+                    outcome = "already-disposed";
+                    break;
+                default:
+                    outcome = "failed";
+                    break;
+            }
+            FlowTrace.Log($"shutdown light off result={outcome}");
         }
 
         /// <summary>
@@ -717,6 +777,51 @@ namespace AniloxRoll.Monitor.Forms
         }
 
         /// <summary>UI 層：Presenter、Helper、PropertyGrid、Canvas 事件。</summary>
+        internal static Dictionary<string, NumericWheelRule> CreatePropertyGridNumericWheelRules(
+            PropertyGridWheelSettings wheelSettings = null)
+        {
+            wheelSettings = wheelSettings ?? new PropertyGridWheelSettings();
+            wheelSettings.Validate();
+            return new Dictionary<string, NumericWheelRule>(StringComparer.Ordinal)
+            {
+                { nameof(InspectionSettings.ab_OpsCam1), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ac_OpsCam2), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ad_OpsCam3), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ae_OpsCam4), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.af_OpsCam5), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ag_OpsCam6), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ah_OpsCam7), new NumericWheelRule(wheelSettings.CamOpsStep, 0.1m) },
+                { nameof(InspectionSettings.ai_OpsSpeed), new NumericWheelRule(wheelSettings.RollSpeedStep, 1m) },
+                { nameof(InspectionSettings.bb_StartCam1), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.bc_StartCam2), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.bd_StartCam3), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.be_StartCam4), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.bf_StartCam5), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.bg_StartCam6), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.bh_StartCam7), new NumericWheelRule(wheelSettings.CameraStartStep) },
+                { nameof(InspectionSettings.cb_CropHead), new NumericWheelRule(wheelSettings.CropStep, 0m) },
+                { nameof(InspectionSettings.cc_CropTail), new NumericWheelRule(wheelSettings.CropStep, 0m) },
+                { nameof(InspectionSettings.fb_BackgroundSampleSeconds), new NumericWheelRule(wheelSettings.BackgroundSampleSecondsStep, 1m) },
+                { nameof(InspectionSettings.dc_HessianMaxFactorV), new NumericWheelRule(wheelSettings.ColumnNormalizationStep, 0.1m) },
+                { nameof(InspectionSettings.dd_HessianMaxFactorH), new NumericWheelRule(wheelSettings.RowNormalizationStep, 0.1m) },
+                { nameof(InspectionSettings.de_RidgeSigma), new NumericWheelRule(wheelSettings.ThinLineRemovalStep, 1m, 50m) },
+                { nameof(InspectionSettings.ec_ErrorValueMeanV), new NumericWheelRule(wheelSettings.ColumnMeanThresholdStep, 0.1m) },
+                { nameof(InspectionSettings.ed_ErrorValueMaxV), new NumericWheelRule(wheelSettings.ColumnMaxThresholdStep, 0.1m) },
+                { nameof(InspectionSettings.ee_ErrorValueMeanH), new NumericWheelRule(wheelSettings.RowMeanThresholdStep, 0.1m) },
+                { nameof(InspectionSettings.ef_ErrorValueMaxH), new NumericWheelRule(wheelSettings.RowMaxThresholdStep, 0.1m) },
+                { nameof(InspectionSettings.fc_GrabLimitSeconds), new NumericWheelRule(wheelSettings.CaptureDurationSecondsStep, 1m) },
+                { nameof(InspectionSettings.hg_WaterfallTotalHeight), new NumericWheelRule(wheelSettings.WaterfallHeightStep, 1000m) },
+                { nameof(InspectionSettings.gc_YearlyYMax), new NumericWheelRule(wheelSettings.YearlyYieldStep, 1000m) },
+                { nameof(InspectionSettings.gd_MonthlyYMax), new NumericWheelRule(wheelSettings.MonthlyYieldStep, 100m) },
+                { nameof(InspectionSettings.ge_DailyYMax), new NumericWheelRule(wheelSettings.DailyYieldStep, 10m) },
+                { nameof(InspectionSettings.LocalMinFreeGB), new NumericWheelRule(wheelSettings.LocalFreeSpaceGbStep, 1m) },
+                { nameof(InspectionSettings.LogRetentionHours), new NumericWheelRule(wheelSettings.LogRetentionHoursStep, 1m) },
+                { nameof(InspectionSettings.LightChannel), new NumericWheelRule(wheelSettings.LightChannelStep, 1m, 4m) },
+                { nameof(InspectionSettings.LightBrightness), new NumericWheelRule(wheelSettings.LightBrightnessStep, 0m, 255m) },
+                { nameof(InspectionSettings.IoPort), new NumericWheelRule(wheelSettings.IoPortStep, 1m, 65535m) }
+            };
+        }
+
         private void InitUiLayer()
         {
             _dateTimeNavigator = new DateTimeNavigator(
@@ -736,13 +841,13 @@ namespace AniloxRoll.Monitor.Forms
 
             _reviewOverviewHelper = new ColumnCurveChartHelper(this.chartReviewColumn);
             _reviewOverviewHelper.SetThresholds(_settings.ErrorValueMeanV, _settings.ErrorValueMaxV);
-            _reviewOverviewHelper.SetVisibleMetrics(_settings.ShowColumnMean, _settings.ShowColumnMax);
+            _reviewOverviewHelper.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
             if (chartReviewColumn.ChartAreas.Count > 0)
                 chartReviewColumn.ChartAreas[0].AxisX.ScaleView.Zoomable = false;
 
             _liveOverviewHelper = new ColumnCurveChartHelper(this.chartLiveColumn);
             _liveOverviewHelper.SetThresholds(_settings.ErrorValueMeanV, _settings.ErrorValueMaxV);
-            _liveOverviewHelper.SetVisibleMetrics(_settings.ShowColumnMean, _settings.ShowColumnMax);
+            _liveOverviewHelper.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
             if (chartLiveColumn.ChartAreas.Count > 0)
                 chartLiveColumn.ChartAreas[0].AxisX.ScaleView.Zoomable = false;
 
@@ -756,11 +861,13 @@ namespace AniloxRoll.Monitor.Forms
             _liveRowSync = new RowCurveSyncCoordinator(_liveRowDisplay);
             _liveRowSync.DataAccepted += OnLiveRowCurveAccepted;
             _liveRowDisplay.SetThresholds(_settings.ErrorValueMeanH, _settings.ErrorValueMaxH);
+            _liveRowDisplay.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
 
             _reviewRowChartHelper = new RowCurveChartHelper(this.chartReviewRow);
             _reviewRowDisplay = new RowCurveDisplayAdapter(_reviewRowChartHelper, GetVerticalDisplayDirection) { FlowName = "RV row" };
             _reviewRowSync = new RowCurveSyncCoordinator(_reviewRowDisplay);
             _reviewRowDisplay.SetThresholds(_settings.ErrorValueMeanH, _settings.ErrorValueMaxH);
+            _reviewRowDisplay.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
 
             chartReviewColumn.PostPaint += (s, e) => LogReviewChartPaint(isRow: false);
             chartReviewRow.PostPaint += (s, e) => LogReviewChartPaint(isRow: true);
@@ -819,6 +926,20 @@ namespace AniloxRoll.Monitor.Forms
             propertyGridSettings.PropertyValueChanged += _propertyGrid_PropertyValueChanged;
             propertyGridSettings.SelectedGridItemChanged -= PropertyGridSettings_SelectedGridItemChanged;
             propertyGridSettings.SelectedGridItemChanged += PropertyGridSettings_SelectedGridItemChanged;
+            _wheelInterceptors.Add(new PropertyGridNumericWheelInterceptor(
+                propertyGridSettings,
+                CreatePropertyGridNumericWheelRules(PropertyGridWheelSettingsStore.Load()),
+                (name, oldValue, newValue) =>
+                    _settingsHub.NotifyExternalChange(name, oldValue, newValue),
+                (name, armed) =>
+                {
+                    ShowPropertyGridHelp(
+                        propertyGridSettings.SelectedGridItem,
+                        armed
+                            ? "滑鼠滾輪：已啟用（再點一次取消）"
+                            : "滑鼠滾輪：已取消（再點一次啟用）");
+                    FlowTrace.Log($"property wheel {(armed ? "armed" : "disarmed")} setting={name}");
+                }));
             AutoFitPropertyGridLabelColumn(propertyGridSettings);
 
 
@@ -866,6 +987,8 @@ namespace AniloxRoll.Monitor.Forms
                         $"viewX={range.LeftMm:F0}~{range.RightMm:F0} " +
                         $"viewY={range.TopMm:F0}~{range.BottomMm:F0}");
                     BeginReviewPrefitProbe(grabId);
+                    _reviewRowSync?.SetExpectedDataLength(
+                        range.ContentHeight * InspectionEngineConfig.DefaultSaveResizeScale);
                     ApplyReviewViewRangeToCharts(
                         range.LeftMm, range.RightMm, range.TopMm, range.BottomMm,
                         prepared: true);
@@ -873,14 +996,14 @@ namespace AniloxRoll.Monitor.Forms
                 };
                 _stitchCoordinator.StitchedImagesReady += (
                     gray, ws, hs, ops, pos, isGlobal, preserveChartView,
-                    feedScale, rowPitchScale) =>
+                    feedScale, rowPitchCorrection) =>
                 {
                     CsvConfigSnapshot cropConfig = _stitchCoordinator.CurrentGrabConfig;
                     _reviewDisplayManager?.SetMainColorMap(ResolveReviewColorMap());
                     _reviewDisplayManager?.PushFrames(gray, ws, hs, ops, pos, isGlobal,
                         _reviewRuntimeState.ScreenMmPerPixel,
                         feedScale,
-                        (_reviewRowDisplay?.RowPitchMm ?? 0) * rowPitchScale,
+                        (_reviewRowDisplay?.RowPitchMm ?? 0) * rowPitchCorrection,
                         ShouldFlipDisplayVertical(),
                         cropConfig?.TrimHeadMm ?? _settings.TrimHeadMm,
                         cropConfig?.TrimTailMm ?? _settings.TrimTailMm,
@@ -1222,7 +1345,7 @@ namespace AniloxRoll.Monitor.Forms
             nameof(InspectionRecipe.ErrorValueMaxV),   "Error Value Max V",  "欄最大閾值",
             nameof(InspectionRecipe.ErrorValueMeanH),  "Error Value Mean H", "列平均閾值",
             nameof(InspectionRecipe.ErrorValueMaxH),   "Error Value Max H",  "列最大閾值",
-            nameof(InspectionRecipe.ColumnCurveMode),  "Column Curve Mode",  "欄曲線判定",
+            nameof(InspectionRecipe.ColumnCurveMode),  "Column Curve Mode",  "欄列曲線判定",
             nameof(InspectionRecipe.Algorithm),        "去背演算法",
             nameof(InspectionRecipe.RidgeDir),         "Ridge 方向",
         };
@@ -1231,7 +1354,11 @@ namespace AniloxRoll.Monitor.Forms
         private void PropertyGridSettings_SelectedGridItemChanged(object sender, SelectedGridItemChangedEventArgs e)
         {
             if (_suppressGridSelChange) return;  // RefreshGridItem trick 暫時切 selection 不更新說明文字
-            var item = e.NewSelection;
+            ShowPropertyGridHelp(e.NewSelection, null);
+        }
+
+        private void ShowPropertyGridHelp(GridItem item, string wheelHint)
+        {
             helpRichText.Clear();
             if (item?.PropertyDescriptor == null) return;
 
@@ -1246,6 +1373,11 @@ namespace AniloxRoll.Monitor.Forms
             {
                 helpRichText.AppendText(Environment.NewLine);
                 helpRichText.AppendText(desc);
+            }
+            if (!string.IsNullOrEmpty(wheelHint))
+            {
+                helpRichText.AppendText(Environment.NewLine);
+                helpRichText.AppendText(wheelHint);
             }
         }
 
@@ -1295,13 +1427,13 @@ namespace AniloxRoll.Monitor.Forms
 
                     if (applyDisplayImmediately)
                     {
-                        ApplyCrossFeatureSettingImpacts(route.Impacts);
+                        ApplyCrossFeatureSettingImpacts(route.Impacts, c.Name);
                         await DispatchSettingOwner(route.Owner, c.Name);
                     }
                 }
                 else
                 {
-                    ApplyCrossFeatureSettingImpacts(route.Impacts);
+                    ApplyCrossFeatureSettingImpacts(route.Impacts, c.Name);
                     await DispatchSettingOwner(route.Owner, c.Name);
                 }
 
@@ -1313,7 +1445,7 @@ namespace AniloxRoll.Monitor.Forms
             finally { _onSettingChangedSemaphore.Release(); }
         }
 
-        private void ApplyCrossFeatureSettingImpacts(SettingImpact impacts)
+        private void ApplyCrossFeatureSettingImpacts(SettingImpact impacts, string settingName)
         {
             if ((impacts & SettingImpact.InspectionService) != 0)
                 _inspectionSettingsCoordinator.ApplySettingsToService();
@@ -1322,13 +1454,11 @@ namespace AniloxRoll.Monitor.Forms
             if ((impacts & SettingImpact.ColumnThresholds) != 0)
             {
                 _reviewOverviewHelper?.SetThresholds(_settings.ErrorValueMeanV, _settings.ErrorValueMaxV);
-                _liveOverviewHelper?.SetThresholds(_settings.ErrorValueMeanV, _settings.ErrorValueMaxV);
-                _reviewOverviewHelper?.SetVisibleMetrics(_settings.ShowColumnMean, _settings.ShowColumnMax);
-                _liveOverviewHelper?.SetVisibleMetrics(_settings.ShowColumnMean, _settings.ShowColumnMax);
+                _reviewOverviewHelper?.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
+                _reviewRowDisplay?.SetVisibleMetrics(_settings.ShowCurveMean, _settings.ShowCurveMax);
             }
             if ((impacts & SettingImpact.RowThresholds) != 0)
             {
-                _liveRowDisplay?.SetThresholds(_settings.ErrorValueMeanH, _settings.ErrorValueMaxH);
                 _reviewRowDisplay?.SetThresholds(_settings.ErrorValueMeanH, _settings.ErrorValueMaxH);
             }
             if ((impacts & SettingImpact.RowPitch) != 0)
@@ -1336,9 +1466,22 @@ namespace AniloxRoll.Monitor.Forms
             if ((impacts & SettingImpact.ReviewCurves) != 0 &&
                 _stitchCoordinator?.IsStitchMode == true)
             {
-                _stitchCoordinator.UpdateStitchedOverviewChart();
-                _stitchCoordinator.RefreshChartsForSettingsChange();
+                if (IsNormalizationSetting(settingName))
+                    ScheduleReviewNormalizationRefresh(settingName);
+                else
+                {
+                    _stitchCoordinator.UpdateStitchedOverviewChart();
+                    _stitchCoordinator.RefreshChartsForSettingsChange();
+                }
             }
+            if ((impacts & SettingImpact.LiveInspectionCurves) != 0)
+                ApplyLiveInspectionSettings(settingName);
+        }
+
+        private static bool IsNormalizationSetting(string settingName)
+        {
+            return settingName == nameof(InspectionSettings.dc_HessianMaxFactorV) ||
+                   settingName == nameof(InspectionSettings.dd_HessianMaxFactorH);
         }
 
         private async Task DispatchSettingOwner(SettingFeatureOwner owner, string name)

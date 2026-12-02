@@ -87,6 +87,7 @@ namespace AniloxRoll.Monitor.Forms
         /// </summary>
         private async Task ResetAndLoadReviewAfterFolderChanged(bool dataPresenterAlreadySynced)
         {
+            string reviewPath = UserSessionState.LastDataPath;
             _stitchCoordinator.InvalidateImageLoad();
             _stitchCoordinator.LastReviewProcessedMode = false;
             _settingsHub.SetBatch(s =>
@@ -114,9 +115,12 @@ namespace AniloxRoll.Monitor.Forms
             {
                 if (!dataPresenterAlreadySynced)
                 {
-                    var reviewPath = UserSessionState.LastDataPath;
                     if (!string.IsNullOrWhiteSpace(reviewPath))
-                        await _dataStatsPresenter.SyncFromReviewFolderAsync(reviewPath);
+                    {
+                        _dataStatsPresenter.PrepareReviewFolderCatalog(
+                            reviewPath,
+                            _imageRepository.GetGrabIdInfosDescending());
+                    }
                 }
                 // 手按【讀取資料】＝刷新+跳最新（GrabIdInfos 降冪，index 0=最新）。
                 // 原本沿用當前選取＝使用者預期落空（2026-07-10 對數）。guard 抑制 combo 事件
@@ -154,6 +158,9 @@ namespace AniloxRoll.Monitor.Forms
                 await _presenter.LoadImagesWithPeriodLockAsync(false, LoadImagesWithReviewConfig);
                 ApplyPostLoadDisplay();
             }
+
+            if (!dataPresenterAlreadySynced && !string.IsNullOrWhiteSpace(reviewPath))
+                await _dataStatsPresenter.CompleteReviewFolderStatisticsAsync(reviewPath);
         }
 
         private async Task ApplyReviewEnhance(bool enableProcess)
@@ -172,6 +179,58 @@ namespace AniloxRoll.Monitor.Forms
             FlowTrace.Log("RV period curves=keep source=display");
             }
             catch (Exception ex) { Trace.WriteLine($"[ApplyReviewEnhance] {ex}"); }
+        }
+
+        private void ScheduleReviewNormalizationRefresh(string settingName)
+        {
+            _pendingReviewNormalizationSetting = settingName;
+            int generation = ++_reviewNormalizationGeneration;
+            if (_reviewNormalizationTimer == null)
+            {
+                _reviewNormalizationTimer = new System.Windows.Forms.Timer { Interval = 100 };
+                _reviewNormalizationTimer.Tick += ReviewNormalizationTimer_Tick;
+            }
+            _reviewNormalizationTimer.Stop();
+            _reviewNormalizationTimer.Start();
+            FlowTrace.Dvt($"RV normalization queued generation={generation} setting={settingName}");
+        }
+
+        private async void ReviewNormalizationTimer_Tick(object sender, EventArgs e)
+        {
+            _reviewNormalizationTimer.Stop();
+            if (_reviewNormalizationApplying)
+            {
+                _reviewNormalizationTimer.Start();
+                return;
+            }
+
+            int generation = _reviewNormalizationGeneration;
+            string settingName = _pendingReviewNormalizationSetting ?? string.Empty;
+            _reviewNormalizationApplying = true;
+            try
+            {
+                _stitchCoordinator?.UpdateStitchedOverviewChart();
+                _stitchCoordinator?.RefreshChartsForSettingsChange();
+                if (_settings.EnableReviewEnhance)
+                    await ApplyReviewEnhance(true);
+
+                FlowTrace.Dvt(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "RV normalization settle generation={0} setting={1} hm={2:F4}/{3:F4}",
+                    generation,
+                    settingName,
+                    _settings.HessianMaxFactorV,
+                    _settings.HessianMaxFactorH));
+            }
+            finally
+            {
+                _reviewNormalizationApplying = false;
+                if (generation != _reviewNormalizationGeneration)
+                {
+                    _reviewNormalizationTimer.Stop();
+                    _reviewNormalizationTimer.Start();
+                }
+            }
         }
 
         private async Task ReloadCurrentStitchedView(bool enableProcess)

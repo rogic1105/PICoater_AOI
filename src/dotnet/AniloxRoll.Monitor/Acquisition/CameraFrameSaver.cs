@@ -1,9 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 using AniloxRoll.Monitor.Core.Services;
 using TanukiCv.Utils;
 
@@ -14,8 +16,17 @@ namespace AniloxRoll.Monitor.Core.Camera
     /// GPU 資料提取（lock + native buffer）仍留在 AniloxCamera，
     /// 提取完的 byte[]/float[] 透過 <see cref="CaptureContext"/> 傳入。
     /// </summary>
-    public class CameraFrameSaver
+    public class CameraFrameSaver : IDisposable
     {
+        private readonly CaptureSaveDispatcher _dispatcher;
+
+        public CameraFrameSaver()
+        {
+            _dispatcher = new CaptureSaveDispatcher(
+                "Capture.Save",
+                ReleaseThreadResources);
+        }
+
         // ── 每相機統計 ──────────────────────────────────────────────────────
 
         /// <summary>最近一幀存檔總大小（bytes，含 raw + proc + bin）。</summary>
@@ -25,7 +36,27 @@ namespace AniloxRoll.Monitor.Core.Camera
         /// <summary>本次 session 累計存檔幀數。</summary>
         public long SessionFrameCount { get; private set; }
 
-        // ── 存檔（Task.Run 內呼叫）──────────────────────────────────────────
+        internal bool TryQueueCapture(CaptureContext ctx, Action<Exception> completed)
+        {
+            return _dispatcher.TryEnqueue(() =>
+            {
+                Exception failure = null;
+                try
+                {
+                    SaveCapture(ctx);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                finally
+                {
+                    completed?.Invoke(failure);
+                }
+            });
+        }
+
+        // ── 存檔（每台相機的固定背景 worker）───────────────────────────────
 
         /// <summary>
         /// 背景執行緒存檔主入口。將 CaptureContext 中的 byte[]/float[] 寫入檔案，
@@ -40,7 +71,7 @@ namespace AniloxRoll.Monitor.Core.Camera
 
             string archivePath = Path.Combine(
                 ctx.SaveDir, ctx.GrabId + CaptureArchiveStore.Extension);
-            var assets = new List<CaptureArchiveAsset>(7)
+            var assets = new List<CaptureArchiveAsset>(9)
             {
                 new CaptureArchiveAsset
                 {
@@ -59,6 +90,12 @@ namespace AniloxRoll.Monitor.Core.Camera
             AddCurveAsset(assets, CaptureAssetKind.MaxColumnCurve, ctx.MaxC, ctx.ScaleForHeader);
             AddCurveAsset(assets, CaptureAssetKind.MeanRowCurve, ctx.MeanR, ctx.ScaleForHeader);
             AddCurveAsset(assets, CaptureAssetKind.MaxRowCurve, ctx.MaxR, ctx.ScaleForHeader);
+            AddStandardMapAsset(
+                assets, CaptureAssetKind.HessianColumnHalf,
+                ctx.HessianCStandard, ctx.StandardWidth, ctx.StandardHeight);
+            AddStandardMapAsset(
+                assets, CaptureAssetKind.HessianRowHalf,
+                ctx.HessianRStandard, ctx.StandardWidth, ctx.StandardHeight);
 
             long frameBytes = CaptureArchiveStore.AppendFrame(
                 archivePath,
@@ -72,7 +109,7 @@ namespace AniloxRoll.Monitor.Core.Camera
             SessionFrameCount++;
 
             // Resource log: 寫入 CSV
-            long ramMB = System.Diagnostics.Process.GetCurrentProcess().WorkingSet64 / (1024 * 1024);
+            long ramMB = GetCurrentWorkingSetMB();
             AppendResourceLog(ctx.CameraId, ctx.OrigWidth, ctx.OrigHeight,
                 ctx.GpuTimeMs, frameBytes, SessionSaveBytes, SessionFrameCount, ramMB);
 
@@ -115,6 +152,21 @@ namespace AniloxRoll.Monitor.Core.Camera
             });
         }
 
+        private static void AddStandardMapAsset(
+            ICollection<CaptureArchiveAsset> assets,
+            CaptureAssetKind kind,
+            byte[] halfBytes,
+            int width,
+            int height)
+        {
+            if (halfBytes == null || halfBytes.Length == 0) return;
+            assets.Add(new CaptureArchiveAsset
+            {
+                Kind = kind,
+                Data = HessianStandardMapCodec.Encode(halfBytes, width, height)
+            });
+        }
+
         internal static float ComputeCurveMeanNormalized(float[] curve)
         {
             if (curve == null || curve.Length == 0) return float.NaN;
@@ -139,6 +191,15 @@ namespace AniloxRoll.Monitor.Core.Camera
         [ThreadStatic] private static Bitmap _reuseBmp24;
         [ThreadStatic] private static int _reuseBmp24W, _reuseBmp24H;
         [ThreadStatic] private static ImageCodecInfo _jpegCodec;
+
+        private static void ReleaseThreadResources()
+        {
+            _reuseBmp24?.Dispose();
+            _reuseBmp24 = null;
+            _reuseBmp24W = 0;
+            _reuseBmp24H = 0;
+            _jpegCodec = null;
+        }
 
         private static ImageCodecInfo GetJpegEncoder()
         {
@@ -237,6 +298,11 @@ namespace AniloxRoll.Monitor.Core.Camera
         // UI 狀態回呼：由 Form 注入，回傳 "Live=T,Review=F,Stitch=Global" 格式
         public static Func<string> GetUiStateCallback { get; set; }
 
+        public void Dispose()
+        {
+            _dispatcher.Dispose();
+        }
+
         // VRAM 查詢用
         private static long _cachedVramMB;
         private static DateTime _lastVramQuery;
@@ -262,8 +328,8 @@ namespace AniloxRoll.Monitor.Core.Camera
 
                 _resourceLogPath = Path.Combine(dir, $"resource-monitor-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
 
-                var proc = System.Diagnostics.Process.GetCurrentProcess();
-                _lastCpuTime = proc.TotalProcessorTime;
+                using (var proc = System.Diagnostics.Process.GetCurrentProcess())
+                    _lastCpuTime = proc.TotalProcessorTime;
                 _lastCpuSample = DateTime.UtcNow;
                 _cpuCoreCount = Environment.ProcessorCount;
 
@@ -384,7 +450,7 @@ namespace AniloxRoll.Monitor.Core.Camera
         public static void AppendReviewResourceLog(string mode, int camCount, int imgCount,
             int w, int h, long loadMs)
         {
-            long ramMB = System.Diagnostics.Process.GetCurrentProcess().WorkingSet64 / (1024 * 1024);
+            long ramMB = GetCurrentWorkingSetMB();
             WriteResourceLine(mode, camCount, w, h, loadMs, 0, 0, imgCount, ramMB);
         }
 
@@ -392,9 +458,10 @@ namespace AniloxRoll.Monitor.Core.Camera
         {
             try
             {
-                var proc = System.Diagnostics.Process.GetCurrentProcess();
+                TimeSpan cpuTime;
+                using (var proc = System.Diagnostics.Process.GetCurrentProcess())
+                    cpuTime = proc.TotalProcessorTime;
                 var now = DateTime.UtcNow;
-                var cpuTime = proc.TotalProcessorTime;
                 double elapsed = (now - _lastCpuSample).TotalMilliseconds;
                 if (elapsed < 10) return 0;
                 double cpuUsed = (cpuTime - _lastCpuTime).TotalMilliseconds;
@@ -403,6 +470,12 @@ namespace AniloxRoll.Monitor.Core.Camera
                 return cpuUsed / elapsed / _cpuCoreCount * 100.0;
             }
             catch { return 0; }
+        }
+
+        private static long GetCurrentWorkingSetMB()
+        {
+            using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                return process.WorkingSet64 / (1024 * 1024);
         }
 
         private static long GetVramMB()
@@ -459,6 +532,90 @@ namespace AniloxRoll.Monitor.Core.Camera
     }
 
     /// <summary>
+    /// Serializes capture archive writes onto one reusable thread. Capture frames can arrive
+    /// concurrently, but JPEG encoder state and file appends must not make the ThreadPool expand
+    /// one worker at a time during a long-running capture session.
+    /// </summary>
+    internal sealed class CaptureSaveDispatcher : IDisposable
+    {
+        private const int ShutdownTimeoutMs = 30000;
+
+        private readonly BlockingCollection<Action> _queue =
+            new BlockingCollection<Action>(new ConcurrentQueue<Action>());
+        private readonly Thread _thread;
+        private readonly Action _releaseThreadResources;
+        private int _disposed;
+
+        public CaptureSaveDispatcher(string threadName, Action releaseThreadResources)
+        {
+            _releaseThreadResources = releaseThreadResources;
+            _thread = new Thread(Run)
+            {
+                IsBackground = true,
+                Name = string.IsNullOrWhiteSpace(threadName) ? "Capture.Save" : threadName
+            };
+            _thread.Start();
+        }
+
+        public bool TryEnqueue(Action work)
+        {
+            if (work == null) throw new ArgumentNullException(nameof(work));
+            if (Volatile.Read(ref _disposed) != 0) return false;
+
+            try
+            {
+                _queue.Add(work);
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+        }
+
+        private void Run()
+        {
+            try
+            {
+                foreach (Action work in _queue.GetConsumingEnumerable())
+                {
+                    try
+                    {
+                        work();
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Trace.TraceWarning(
+                            $"[CaptureSaveDispatcher] {ex.GetType().Name}: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                _releaseThreadResources?.Invoke();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+
+            _queue.CompleteAdding();
+            if (Thread.CurrentThread == _thread) return;
+
+            if (_thread.Join(ShutdownTimeoutMs))
+            {
+                _queue.Dispose();
+                return;
+            }
+
+            System.Diagnostics.Trace.TraceWarning(
+                $"[CaptureSaveDispatcher] shutdown timed out after {ShutdownTimeoutMs}ms; " +
+                "the background worker will finish the queued archive write before process exit.");
+        }
+    }
+
+    /// <summary>
     /// TrySaveCapture 的資料快照。GPU 提取後建立，傳給 CameraFrameSaver 在背景執行緒存檔。
     /// </summary>
     public struct CaptureContext
@@ -466,12 +623,16 @@ namespace AniloxRoll.Monitor.Core.Camera
         public byte[] RawBytes;
         public byte[] ProcCBytes;
         public byte[] ProcRBytes;
+        public byte[] HessianCStandard;
+        public byte[] HessianRStandard;
         public float[] MeanC;
         public float[] MaxC;
         public float[] MeanR;
         public float[] MaxR;
         public int ResizeWidth;
         public int ResizeHeight;
+        public int StandardWidth;
+        public int StandardHeight;
         public int JpgQuality;
         public int ScaleForHeader;
         public string SaveDir;

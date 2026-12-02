@@ -146,6 +146,51 @@ namespace AniloxRoll.Monitor.Tests
         }
 
         [Test]
+        public void ColumnIntensityScale_RecolorsStoredHistoryUsingItsFrameSourceGain()
+        {
+            using (var host = new Panel { Size = new Size(320, 240) })
+            using (var view = new WaterfallView(
+                host,
+                camCount: 1,
+                totalHeight: 1000,
+                fullMode: WaterfallFullMode.Restart,
+                screenMmPerPx: 0.264))
+            {
+                view.SetLayout(new[] { 0.0 }, new[] { 1000000.0 }, 1.0);
+                view.SetExpectedFramePeriod(periodTicks: 100, periodMs: 100);
+                view.SetDisplayLayer(WaterfallFrameLayer.Column);
+                view.SetLayerIntensityScale(WaterfallFrameLayer.Column, 0.5f);
+
+                byte[] raw = { 0, 0, 0, 0 };
+                byte[] column = { 255, 255, 255, 255 };
+                view.PushFrameVariants(
+                    1, raw, column, raw, 2, 2, tick: 100,
+                    columnSourceGain: 2f, rowSourceGain: 0f);
+                view.PushFrameVariants(
+                    1, raw, column, raw, 2, 2, tick: 200,
+                    columnSourceGain: 2f, rowSourceGain: 0f);
+
+                Thread.Sleep(200);
+                Application.DoEvents();
+                Assert.That(
+                    SpinWait.SpinUntil(
+                        () => ReadPrivate<int>(view, "_writeRow") >= 2 &&
+                              !ReadPrivate<bool>(view, "_writerRunning"),
+                        2000),
+                    Is.True,
+                    "waterfall writer did not persist the source gain with the aligned band");
+
+                using (Bitmap halfScale = ReadRegion(view, width: 2))
+                    Assert.That(halfScale.GetPixel(0, 0).R, Is.EqualTo(64).Within(1));
+
+                view.SetLayerIntensityScale(WaterfallFrameLayer.Column, 1f);
+
+                using (Bitmap fullScale = ReadRegion(view, width: 2))
+                    Assert.That(fullScale.GetPixel(0, 0).R, Is.EqualTo(128).Within(1));
+            }
+        }
+
+        [Test]
         public void HorizontalCrop_PreservesWaterfallHistoryAndWriteHead()
         {
             using (var host = new Panel { Size = new Size(320, 240) })
@@ -258,7 +303,7 @@ namespace AniloxRoll.Monitor.Tests
                     new[] { 1000000.0, 1000000.0 },
                     refOpsMm: 1.0);
                 view.SetExpectedFramePeriod(periodTicks: 500, periodMs: 500);
-                view.Reset();
+                view.Reset(new[] { 1, 2 });
 
                 view.PushFrame(1, new byte[] { 10, 11, 12, 13 }, 2, 2, tick: 1000);
                 view.PushFrame(2, new byte[] { 20, 21, 22, 23 }, 2, 2, tick: 1002);
@@ -269,6 +314,79 @@ namespace AniloxRoll.Monitor.Tests
                     SpinWait.SpinUntil(() => ReadPrivate<int>(view, "_writeRow") >= 2, 1000),
                     Is.True,
                     "the first aligned camera set should not wait for a second frame to learn its period");
+            }
+        }
+
+        [Test]
+        public void ExpectedCameraSet_DoesNotFlushFirstBandWhileAnotherCameraIsCopying()
+        {
+            using (var host = new Panel { Size = new Size(320, 240) })
+            using (var view = new WaterfallView(
+                host,
+                camCount: 2,
+                totalHeight: 1000,
+                fullMode: WaterfallFullMode.Restart,
+                screenMmPerPx: 0.264))
+            {
+                var flow = new List<string>();
+                view.FlowLog = flow.Add;
+                view.SetLayout(
+                    new[] { 0.0, 2.0 },
+                    new[] { 1000000.0, 1000000.0 },
+                    refOpsMm: 1.0);
+                view.SetExpectedFramePeriod(periodTicks: 500, periodMs: 500);
+                view.Reset(new[] { 1, 2 });
+
+                view.PushFrame(2, new byte[] { 20, 21, 22, 23 }, 2, 2, tick: 1002);
+                Thread.Sleep(250);
+                Application.DoEvents();
+                Assert.That(ReadPrivate<int>(view, "_writeRow"), Is.EqualTo(0));
+
+                view.PushFrame(1, new byte[] { 10, 11, 12, 13 }, 2, 2, tick: 1000);
+                Assert.That(
+                    SpinWait.SpinUntil(() => ReadPrivate<int>(view, "_writeRow") >= 2, 1000),
+                    Is.True);
+                Assert.That(ReadPrivate<int>(view, "_writeRow"), Is.EqualTo(2));
+                Assert.That(
+                    flow.Exists(line => line.Contains(
+                        "band first generation=1 seq=0 cams=1,2 expected=1,2")),
+                    Is.True);
+            }
+        }
+
+        [Test]
+        public void ExpectedCameraSet_MapsEachCamerasFirstAcceptedFrameToFirstBand()
+        {
+            using (var host = new Panel { Size = new Size(320, 240) })
+            using (var view = new WaterfallView(
+                host,
+                camCount: 2,
+                totalHeight: 1000,
+                fullMode: WaterfallFullMode.Restart,
+                screenMmPerPx: 0.264))
+            {
+                var flow = new List<string>();
+                view.FlowLog = flow.Add;
+                view.SetLayout(
+                    new[] { 0.0, 2.0 },
+                    new[] { 1000000.0, 1000000.0 },
+                    refOpsMm: 1.0);
+                view.SetExpectedFramePeriod(periodTicks: 500, periodMs: 500);
+                view.Reset(new[] { 1, 2 });
+
+                view.PushFrame(1, new byte[] { 10, 11, 12, 13 }, 2, 2, tick: 1000);
+                view.PushFrame(2, new byte[] { 20, 21, 22, 23 }, 2, 2, tick: 1501);
+                Thread.Sleep(250);
+                Application.DoEvents();
+
+                Assert.That(
+                    SpinWait.SpinUntil(() => ReadPrivate<int>(view, "_writeRow") >= 2, 1000),
+                    Is.True);
+                Assert.That(
+                    flow.Exists(line => line.Contains(
+                        "band first generation=1 seq=0 cams=1,2 expected=1,2")),
+                    Is.True,
+                    "each camera's first accepted frame belongs to the capture boundary even when hardware ticks differ by one period");
             }
         }
 

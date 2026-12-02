@@ -40,6 +40,38 @@ def result(report, rule: str):
 
 
 class GlobalContractValidatorTests(unittest.TestCase):
+    def test_shutdown_light_off_before_release_passes(self):
+        report = GlobalContractValidator().validate(
+            session(
+                "ui:關閉程式",
+                "shutdown light off result=sent",
+                "shutdown resources released",
+            )
+        )
+        self.assertEqual(CheckStatus.PASS, result(report, "G2.light-off").status)
+
+    def test_shutdown_light_command_failure_fails(self):
+        report = GlobalContractValidator().validate(
+            session(
+                "ui:關閉程式",
+                "shutdown light off result=failed",
+                "shutdown resources released",
+            )
+        )
+        self.assertEqual(CheckStatus.FAIL, result(report, "G2.light-off").status)
+
+    def test_legacy_shutdown_without_light_evidence_is_not_covered(self):
+        report = GlobalContractValidator().validate(
+            session(
+                "ui:關閉程式",
+                "shutdown resources released",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.NOT_COVERED,
+            result(report, "G2.light-off").status,
+        )
+
     def test_overlay_restore_and_synchronized_change_pass(self):
         report = GlobalContractValidator().validate(
             session(
@@ -59,6 +91,339 @@ class GlobalContractValidatorTests(unittest.TestCase):
 
 
 class SettingsFlowValidatorTests(unittest.TestCase):
+    def test_curve_metric_mode_applies_to_all_row_charts(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[eca_ColumnCurveMode]=Mean",
+                "setting route eca_ColumnCurveMode owner=DataStats "
+                "effects=ColumnThresholds+ReviewCurves+LiveInspectionCurves",
+                "RV row metrics mean=True max=False",
+                "DT row metrics mean=True max=False",
+                "live inspection apply setting=eca_ColumnCurveMode "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Mean direction=Both "
+                "action=refresh",
+                "LC row metrics mean=True max=False",
+            )
+        )
+
+        self.assertEqual(CheckStatus.PASS, result(report, "S1.curve-metrics").status)
+
+    def test_curve_metric_mode_rejects_row_chart_left_on_max(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[eca_ColumnCurveMode]=Mean",
+                "setting route eca_ColumnCurveMode owner=DataStats "
+                "effects=ColumnThresholds+ReviewCurves+LiveInspectionCurves",
+                "RV row metrics mean=True max=False",
+                "DT row metrics mean=True max=True",
+                "live inspection apply setting=eca_ColumnCurveMode "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Mean direction=Both "
+                "action=refresh",
+                "LC row metrics mean=True max=False",
+            )
+        )
+
+        self.assertEqual(CheckStatus.FAIL, result(report, "S1.curve-metrics").status)
+
+    def test_live_inspection_settings_scale_and_light_stimulus_pass(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[dc_HessianMaxFactorV]=0.5",
+                "setting route dc_HessianMaxFactorV owner=DataStats "
+                "effects=InspectionService+CapturePolicy+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dc_HessianMaxFactorV "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "ui:閮剖?[dd_HessianMaxFactorH]=1.0",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dd_HessianMaxFactorH "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "live row normalize captureHm=0.5000 rowHm=1.0000 ratio=0.5000",
+                "DT curve refresh 260804-135456 "
+                "reason=setting-dd_HessianMaxFactorH "
+                "column=False row=True source=memory preserveRange=True "
+                "rangeDelta=0.0000",
+                "live inspection stimulus brightness=100 direction=col "
+                "mean=0.1000 max=0.3000 threshold=0.2000/0.6000 "
+                "mode=Both verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=100 direction=row "
+                "mean=0.1200 max=0.3200 threshold=0.2000/0.6000 "
+                "mode=Both verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=255 direction=col "
+                "mean=0.1001 max=0.3001 threshold=0.2000/0.6000 "
+                "mode=Both verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=255 direction=row "
+                "mean=0.1201 max=0.3201 threshold=0.2000/0.6000 "
+                "mode=Both verdict=O source=light-surrogate-not-mura",
+            )
+        )
+
+        self.assertEqual(CheckStatus.PASS, result(report, "S1.live-apply").status)
+        self.assertEqual(CheckStatus.PASS, result(report, "S1.row-normalize").status)
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "S1.report-preserve-range").status,
+        )
+        self.assertEqual(CheckStatus.PASS, result(report, "S1.light-stimulus").status)
+
+    def test_live_inspection_stimulus_rejects_wrong_verdict(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[ec_ErrorValueMeanV]=0.2",
+                "setting route ec_ErrorValueMeanV owner=DataStats "
+                "effects=InspectionService+ColumnThresholds+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=ec_ErrorValueMeanV "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Mean direction=Both action=refresh",
+                "live inspection stimulus brightness=100 direction=col "
+                "mean=0.1000 max=0.3000 threshold=0.2000/0.6000 "
+                "mode=Mean verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=100 direction=row "
+                "mean=0.1000 max=0.3000 threshold=0.2000/0.6000 "
+                "mode=Both verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=255 direction=col "
+                "mean=0.3000 max=0.3000 threshold=0.2000/0.6000 "
+                "mode=Mean verdict=O source=light-surrogate-not-mura",
+                "live inspection stimulus brightness=255 direction=row "
+                "mean=0.3000 max=0.7000 threshold=0.2000/0.6000 "
+                "mode=Both verdict=X source=light-surrogate-not-mura",
+            )
+        )
+
+        self.assertEqual(CheckStatus.FAIL, result(report, "S1.light-stimulus").status)
+
+    def test_live_normalization_output_accepts_latest_curve_and_pixel_ratio(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dc_HessianMaxFactorV]=0.8",
+                "setting route dc_HessianMaxFactorV owner=DataStats "
+                "effects=InspectionService+CapturePolicy+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dc_HessianMaxFactorV "
+                "hm=0.8000/0.5000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "set:[dc_HessianMaxFactorV]=1.0",
+                "setting route dc_HessianMaxFactorV owner=DataStats "
+                "effects=InspectionService+CapturePolicy+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dc_HessianMaxFactorV "
+                "hm=1.0000/0.5000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "live curve applied setting=dc_HessianMaxFactorV generation=2 "
+                "hm=1.0000/0.5000 colMeanPeak=0.2000 colMaxPeak=0.7000 "
+                "rowMeanPeak=0.1000 rowMaxPeak=0.3000 "
+                "rowAction=rescale-current rowWrite=3000->3000",
+                "live image scale source=adaptive-standard-half captureHm=0.5000 "
+                "currentHm=1.0000/0.5000 scale=1.0000/0.5000",
+                "RV normalization queued generation=1 setting=dc_HessianMaxFactorV",
+                "RV normalization queued generation=2 setting=dc_HessianMaxFactorV",
+                "RV normalization settle generation=2 setting=dc_HessianMaxFactorV "
+                "hm=1.0000/0.5000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "S1.live-normalization-output").status,
+        )
+
+    def test_live_normalization_output_rejects_stale_curve_and_wrong_pixel_ratio(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dd_HessianMaxFactorH]=1.0",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dd_HessianMaxFactorH "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "live curve applied setting=dd_HessianMaxFactorH generation=4 "
+                "hm=0.5000/0.5000 colMeanPeak=0.2000 colMaxPeak=0.7000 "
+                "rowMeanPeak=0.1000 rowMaxPeak=0.3000 "
+                "rowAction=rescale-current rowWrite=3000->3000",
+                "live image scale source=adaptive-standard-half captureHm=0.5000 currentHm=0.5000/1.0000 "
+                "scale=1.0000/1.0000",
+                "RV normalization queued generation=4 setting=dd_HessianMaxFactorH",
+                "RV normalization settle generation=3 setting=dd_HessianMaxFactorH "
+                "hm=0.5000/1.0000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.live-normalization-output").status,
+        )
+
+    def test_live_normalization_output_rejects_waterfall_append(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dd_HessianMaxFactorH]=1.0",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dd_HessianMaxFactorH "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "live curve applied setting=dd_HessianMaxFactorH generation=4 "
+                "hm=0.5000/1.0000 colMeanPeak=0.2000 colMaxPeak=0.7000 "
+                "rowMeanPeak=0.1000 rowMaxPeak=0.3000 "
+                "rowAction=rescale-current rowWrite=3000->6000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.live-normalization-output").status,
+        )
+
+    def test_live_pixel_curve_probe_accepts_same_frame_peaks(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dc_HessianMaxFactorV]=1.0",
+                "live pixel-curve probe cam1 tick=123 axis=C "
+                "captureHm=0.5000 currentHm=1.0000 sourceGain=1.2500 imagePeak=0.8000 "
+                "curveMeanPeak=0.2000 curveMaxPeak=0.8030 delta=0.0030 "
+                "sourceImageMax=102.0000 sourceCurveMax=102.3825 "
+                "verdict=match reason=none",
+                "live pixel-curve probe cam1 tick=123 axis=R "
+                "captureHm=0.5000 currentHm=0.5000 sourceGain=1.2500 imagePeak=0.4000 "
+                "curveMeanPeak=0.1000 curveMaxPeak=0.4000 delta=0.0000 "
+                "sourceImageMax=102.0000 sourceCurveMax=102.0000 "
+                "verdict=match reason=none",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "S1.live-pixel-curve").status,
+        )
+
+    def test_live_pixel_curve_probe_rejects_diverged_image(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dc_HessianMaxFactorV]=1.0",
+                "live pixel-curve probe cam1 tick=123 axis=C "
+                "captureHm=0.5000 currentHm=1.0000 sourceGain=1.2500 imagePeak=0.2000 "
+                "curveMeanPeak=0.1000 curveMaxPeak=0.8000 delta=0.6000 "
+                "sourceImageMax=25.5000 sourceCurveMax=102.0000 "
+                "verdict=mismatch reason=max-delta",
+                "live pixel-curve probe cam1 tick=123 axis=R "
+                "captureHm=0.5000 currentHm=0.5000 sourceGain=1.2500 imagePeak=0.4000 "
+                "curveMeanPeak=0.1000 curveMaxPeak=0.4000 delta=0.0000 "
+                "sourceImageMax=102.0000 sourceCurveMax=102.0000 "
+                "verdict=match reason=none",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.live-pixel-curve").status,
+        )
+
+    def test_live_pixel_curve_probe_rejects_quantized_zero_image(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "set:[dc_HessianMaxFactorV]=10.3",
+                "live pixel-curve probe cam1 tick=123 axis=C "
+                "captureHm=10.3000 currentHm=10.3000 sourceGain=100.0000 imagePeak=0.0000 "
+                "curveMeanPeak=0.0008 curveMaxPeak=0.0029 delta=0.0029 "
+                "sourceImageMax=0.0000 sourceCurveMax=0.7395 "
+                "verdict=mismatch reason=quantized-zero",
+                "live pixel-curve probe cam1 tick=123 axis=R "
+                "captureHm=10.3000 currentHm=41.5000 sourceGain=100.0000 imagePeak=0.0000 "
+                "curveMeanPeak=0.0004 curveMaxPeak=0.0011 delta=0.0011 "
+                "sourceImageMax=0.0000 sourceCurveMax=0.0689 "
+                "verdict=mismatch reason=quantized-zero",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.live-pixel-curve").status,
+        )
+
+    def test_report_refresh_rejects_physical_range_jump(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[dd_HessianMaxFactorH]=1.0",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "DT curve refresh 260804-135456 "
+                "reason=setting-dd_HessianMaxFactorH "
+                "column=False row=True source=memory preserveRange=True "
+                "rangeDelta=12.5000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.report-preserve-range").status,
+        )
+
+    def test_hessian_standard_image_brightness_follows_gain(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[dd_HessianMaxFactorH]=0.5",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dd_HessianMaxFactorH "
+                "hm=1.0000/0.5000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "RV hessian standard 260804-135456 dir=R gain=0.5 scale=25 "
+                "sampleMin=0 sampleMax=128 sampleMean=12.500",
+                "ui:設定[dd_HessianMaxFactorH]=1.0",
+                "setting route dd_HessianMaxFactorH owner=DataStats "
+                "effects=ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dd_HessianMaxFactorH "
+                "hm=1.0000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "RV hessian standard 260804-135456 dir=R gain=1 scale=25 "
+                "sampleMin=0 sampleMax=255 sampleMean=25.000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "S1.hessian-image-gain").status,
+        )
+
+    def test_hessian_standard_image_rejects_inverse_gain(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[dc_HessianMaxFactorV]=0.5",
+                "setting route dc_HessianMaxFactorV owner=DataStats "
+                "effects=InspectionService+CapturePolicy+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dc_HessianMaxFactorV "
+                "hm=0.5000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "RV hessian standard 260804-135456 dir=C gain=0.5 scale=25 "
+                "sampleMin=0 sampleMax=255 sampleMean=30.000",
+                "ui:設定[dc_HessianMaxFactorV]=1.0",
+                "setting route dc_HessianMaxFactorV owner=DataStats "
+                "effects=InspectionService+CapturePolicy+ReviewCurves+LiveInspectionCurves",
+                "live inspection apply setting=dc_HessianMaxFactorV "
+                "hm=1.0000/1.0000 thresholdC=0.2000/0.6000 "
+                "thresholdR=0.2000/0.6000 mode=Both direction=Both "
+                "action=normalization-latest",
+                "RV hessian standard 260804-135456 dir=C gain=1 scale=25 "
+                "sampleMin=0 sampleMax=128 sampleMean=15.000",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "S1.hessian-image-gain").status,
+        )
+
     def test_direction_and_review_enhance_are_followed_by_required_updates(self):
         report = SettingsFlowValidator().validate(
             session(
@@ -68,6 +433,8 @@ class SettingsFlowValidatorTests(unittest.TestCase):
                 "RV loadGrab begin 260720-120000（proc=True）",
                 "RV loadGrab curves=keep source=display 260720-120000",
                 "RV pushFrames 7/7（merge=True, feedScale=1, chartView=keep）",
+                "RV variantView keep beforeX=0.00~10.00 beforeY=20.00~0.00 "
+                "afterX=0.00~10.00 afterY=20.00~0.00 maxDelta=0.000",
                 "RV loadGrab done 260720-120000（21ms）",
                 "ui:設定[hee_VerticalDirection]=TopToBottom",
                 "setting route hee_VerticalDirection owner=LiveLayout effects=None",
@@ -143,6 +510,20 @@ class SettingsFlowValidatorTests(unittest.TestCase):
             CheckStatus.FAIL, result(report, "S5.enhance-heatmap").status
         )
 
+    def test_enhance_heatmap_accepts_reentrant_view_state_instrument(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[hda_EnhanceHeatmap]=Cold",
+                "setting route hda_EnhanceHeatmap owner=Enhance effects=None",
+                "RV state viewX -65~2535 viewY -3767~4267",
+                "enhance heatmap mode=Cold live=gray review=gray "
+                "scope=main-only data=unchanged",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "S5.enhance-heatmap").status
+        )
+
     def test_display_crop_is_display_only_and_reflects_setting(self):
         report = SettingsFlowValidator().validate(
             session(
@@ -171,6 +552,22 @@ class SettingsFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.FAIL, result(report, "S6.display-crop").status
+        )
+
+    def test_display_crop_accepts_blank_canvas_before_first_frame(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "ui:設定[cb_CropHead]=25",
+                "setting route cb_CropHead owner=LiveLayout effects=None",
+                "displayCrop applied head=25.00 tail=10.00 mode=IC "
+                "content=0x0 zoom=1.000000 fit=False frames=dynamic",
+                "displayCrop head=25.00 tail=10.00 "
+                "scope=main+column-chart data=unchanged "
+                "waterfallHistory=preserved",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "S6.display-crop").status
         )
 
     def test_display_crop_during_grab_uses_last_value_at_stop(self):
@@ -253,6 +650,8 @@ class SettingsFlowValidatorTests(unittest.TestCase):
                 "setting route hd_EnableReviewEnhance owner=Enhance effects=None",
                 "RV period load 2026-07-21 08:00:00.000 images=7/7 proc=True cfg=yes",
                 "RV pushFrames 7/7（merge=True, feedScale=1, chartView=keep）",
+                "RV variantView keep beforeX=0.00~10.00 beforeY=20.00~0.00 "
+                "afterX=0.00~10.00 afterY=20.00~0.00 maxDelta=0.000",
                 "RV period curves=keep source=display",
             )
         )
@@ -272,6 +671,44 @@ class SettingsFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.FAIL, result(report, "S2.review-enhance").status
+        )
+
+    def test_review_enhance_physical_viewport_drift_fails(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "RV loadGrab done 260720-120000（20ms）",
+                "ui:設定[hd_EnableReviewEnhance]=True",
+                "setting route hd_EnableReviewEnhance owner=Enhance effects=None",
+                "RV loadGrab begin 260720-120000（proc=True）",
+                "RV loadGrab curves=keep source=display 260720-120000",
+                "RV pushFrames 7/7（merge=True, feedScale=25, chartView=keep）",
+                "RV variantView keep beforeX=0.00~10.00 beforeY=20.00~0.00 "
+                "afterX=0.00~10.00 afterY=100.00~0.00 maxDelta=80.000",
+                "RV loadGrab done 260720-120000（21ms）",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL, result(report, "S2.review-enhance").status
+        )
+
+    def test_review_enhance_ignores_later_user_view_changes(self):
+        report = SettingsFlowValidator().validate(
+            session(
+                "RV loadGrab done 260720-120000（20ms）",
+                "ui:設定[hd_EnableReviewEnhance]=True",
+                "setting route hd_EnableReviewEnhance owner=Enhance effects=None",
+                "RV loadGrab begin 260720-120000（proc=True）",
+                "RV loadGrab curves=keep source=display 260720-120000",
+                "RV pushFrames 7/7（merge=True, feedScale=25, chartView=keep）",
+                "RV variantView keep beforeX=0.00~10.00 beforeY=20.00~0.00 "
+                "afterX=0.00~10.00 afterY=20.00~0.00 maxDelta=0.000",
+                "RV loadGrab done 260720-120000（21ms）",
+                "RV mainRange 260720-120000 viewX=2~8 viewY=18~4",
+            )
+        )
+
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "S2.review-enhance").status
         )
 
     def test_image_variant_only_does_not_require_a_new_prefit(self):
@@ -491,6 +928,28 @@ class ReviewFlowValidatorTests(unittest.TestCase):
 
 
 class DataFlowValidatorTests(unittest.TestCase):
+    def test_single_selection_does_not_own_setting_verdict_list_reload(self):
+        report = DataFlowValidator().validate(
+            session(
+                "ui:【報表序號】→ 260804-135344",
+                "DT selected 260804-135344 stats=cache list=keep ms=0",
+                "DT verdict refresh source=peak-index columns=210000 rows=30000",
+                "DT list reload range=240115-080000~260615-081639 "
+                "rows=30000 ms=4 source=index",
+            )
+        )
+        self.assertEqual(CheckStatus.PASS, result(report, "D3.list-keep").status)
+
+    def test_single_selection_direct_list_reload_remains_failure(self):
+        report = DataFlowValidator().validate(
+            session(
+                "ui:【報表序號】→ 260804-135344",
+                "DT list reload range=240115-080000~260615-081639 "
+                "rows=30000 ms=4 source=index",
+            )
+        )
+        self.assertEqual(CheckStatus.FAIL, result(report, "D3.list-keep").status)
+
     def test_column_chart_peak_matches_single_record_verdict(self):
         report = DataFlowValidator().validate(
             session(
@@ -530,6 +989,16 @@ class DataFlowValidatorTests(unittest.TestCase):
                 "max=0.3366/0.3000 result=fail cause=max source=merged-curve",
                 "DT verdict 260804-135533 cam=1 mean=0.3341/0.3000 "
                 "max=0.3366/0.3000 result=fail cause=both source=merged-curve",
+            )
+        )
+        self.assertEqual(CheckStatus.PASS, result(report, "D1.verdict").status)
+
+    def test_column_verdict_ignores_peak_index_refresh_instrument(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict refresh source=peak-index columns=1983 rows=1983",
+                "DT verdict 260804-135533 cam=1 mean=0.1000/0.2000 "
+                "max=0.4000/0.6000 result=pass cause=none source=merged-curve",
             )
         )
         self.assertEqual(CheckStatus.PASS, result(report, "D1.verdict").status)
@@ -582,15 +1051,74 @@ class DataFlowValidatorTests(unittest.TestCase):
             CheckStatus.FAIL, result(report, "D1.verdict-click").status
         )
 
+    def test_column_verdict_settings_audit_accepts_projected_list_result(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict audit 260804-135344 trigger=settings cam=1 mode=max "
+                "mean=1.5000/1.2000 enabled=0 max=1.8000/2.0000 enabled=1 "
+                "result=pass cause=none list=pass source=visible-curve-index",
+                "DT row verdict audit 260804-135344 trigger=settings mode=max "
+                "mean=1.5000/1.2000 enabled=0 max=1.8000/2.0000 enabled=1 "
+                "result=pass cause=none list=pass source=visible-curve-index",
+                "DT verdict audit done 260804-135344 trigger=settings cams=1",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.verdict-click").status
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-verdict-click").status
+        )
+
+    def test_row_chart_alignment_uses_same_display_transaction(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row curve display 260804-135344 mode=both "
+                "mean=0.3000/0.4000 max=0.4500/0.5000 scale=0.5000 points=3000",
+                "DT row verdict 260804-135344 merged=1 mode=both "
+                "mean=0.3000/0.4000 enabled=1 max=0.4500/0.5000 enabled=1 "
+                "result=pass cause=none source=visible-merged-curve",
+                "DT row verdict 260804-135344 merged=1 mode=max "
+                "mean=0.3000/0.4000 enabled=0 max=0.4500/0.5000 enabled=1 "
+                "result=pass cause=none source=visible-merged-curve",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-chart-verdict").status
+        )
+
     def test_column_verdict_index_accounts_for_summary_bins_and_missing(self):
         report = DataFlowValidator().validate(
             session(
+                "DT verdict index apply=partial gen=1 summaries=1388 "
+                "pending=595/1983 cams=2776 verdicts=2776 ms=450",
                 "DT verdict index apply=ok gen=1 summaries=1388 bins=590 "
                 "missing=5/1983 cams=3956 verdicts=3956 ms=12000"
             )
         )
         self.assertEqual(
             CheckStatus.PASS, result(report, "D1.verdict-index").status
+        )
+
+    def test_column_verdict_cache_accepts_cold_then_warm_read(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict cache gen=1 hits=0/1983 days=0 loadMs=2",
+                "DT verdict cache gen=2 hits=1983/1983 days=26 loadMs=12",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.verdict-cache").status
+        )
+
+    def test_column_verdict_cache_rejects_hits_without_loaded_day(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict cache gen=2 hits=10/10 days=0 loadMs=1",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL, result(report, "D1.verdict-cache").status
         )
 
     def test_column_verdict_index_rejects_unaccounted_grabs(self):
@@ -602,6 +1130,90 @@ class DataFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.FAIL, result(report, "D1.verdict-index").status
+        )
+
+    def test_column_verdict_index_rejects_unaccounted_partial_phase(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict index apply=partial gen=1 summaries=1388 "
+                "pending=500/1983 cams=2776 verdicts=2776 ms=450"
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL, result(report, "D1.verdict-index").status
+        )
+
+    def test_column_verdict_index_rejects_background_failure(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT verdict index apply=failed gen=2 "
+                "stage=summaries error=InvalidOperationException"
+            )
+        )
+        verdict = result(report, "D1.verdict-index")
+        self.assertEqual(CheckStatus.FAIL, verdict.status)
+        self.assertIn("apply=failed", verdict.detail)
+
+    def test_row_verdict_normalization_crosses_threshold_both_directions(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row verdict 260807-143112 merged=1 mode=max "
+                "mean=0.1000/0.7000 enabled=0 max=0.5000/0.6000 enabled=1 "
+                "result=pass cause=none source=visible-merged-curve",
+                "DT row verdict 260807-143112 merged=1 mode=max "
+                "mean=0.6800/0.7000 enabled=0 max=0.8500/0.6000 enabled=1 "
+                "result=fail cause=max source=visible-merged-curve",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-verdict").status
+        )
+
+    def test_row_chart_peak_matches_list_verdict_source(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row curve display 260807-143112 mode=max "
+                "mean=0.6800/0.7000 max=0.8500/0.6000 scale=3.4000 points=3000",
+                "DT row verdict 260807-143112 merged=1 mode=max "
+                "mean=0.6800/0.7000 enabled=0 max=0.8500/0.6000 enabled=1 "
+                "result=fail cause=max source=visible-merged-curve",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-chart-verdict").status
+        )
+
+    def test_row_verdict_click_rejects_stale_list_result(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row verdict click 260807-143112 mode=max "
+                "mean=0.6800/0.7000 enabled=0 max=0.8500/0.6000 enabled=1 "
+                "result=fail cause=max list=pass source=visible-curve-index",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL, result(report, "D1.row-verdict-click").status
+        )
+
+    def test_row_verdict_index_respects_disabled_direction(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row verdict index apply=ok gen=4 rows=250 verdicts=0 enabled=0"
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-verdict-index").status
+        )
+
+    def test_row_verdict_index_accepts_partial_summary_phase(self):
+        report = DataFlowValidator().validate(
+            session(
+                "DT row verdict index apply=partial gen=4 rows=200 verdicts=200 enabled=1",
+                "DT row verdict index apply=ok gen=4 rows=250 verdicts=250 enabled=1",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "D1.row-verdict-index").status
         )
 
     def test_range_preview_finishes_running_then_jumps_to_latest(self):
@@ -825,6 +1437,29 @@ class DataFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(CheckStatus.PASS, result(report, "D3.fit").status)
 
+    def test_single_fit_accepts_equivalent_hessian_standard_map_geometry(self):
+        report = DataFlowValidator().validate(
+            session(
+                "ui:?銵典??? 260721-080001",
+                "DT selected 260721-080001 stats=cache list=keep ms=1",
+                "DT prefit 260721-080001 content=20000x15000 viewX=0~2000 viewY=1500~0 source=main-geometry",
+                "RV loadGrab begin 260721-080001",
+                "RV prefit 260721-080001 content=20000x15000 viewport=1000x600 viewX=0~2000 viewY=1500~0",
+                "RV prefitPaint 260721-080001 chart=col after=0ms axis=0~2000/view=0~2000",
+                "RV chartRange 260721-080001 chart=col axis=0~2000/view=0~2000",
+                "RV prefitPaint 260721-080001 chart=row after=0ms axis=0~1500/view=0~1500",
+                "RV chartRange 260721-080001 chart=row axis=0~1500/view=0~1500",
+                "RV prefitApply 260721-080001 after=0ms visible=True col=axis=0~2000/view=0~2000 row=axis=0~1500/view=0~1500",
+                "RV mainRange 260721-080001 viewX=0~2000 viewY=1500~0",
+                "DT chartRange 260721-080001 chart=col axis=0~2000/view=0~2000",
+                "DT chartRange 260721-080001 chart=row axis=0~1500/view=0~1500",
+                "RV lodRebind merge 4000x3000",
+                "RV pushFrames 2/7 merge=True, feedScale=25, chartView=publish",
+                "RV loadGrab done 260721-080001",
+            )
+        )
+        self.assertEqual(CheckStatus.PASS, result(report, "D3.fit").status)
+
     def test_single_fit_fails_when_review_lod_geometry_differs(self):
         report = DataFlowValidator().validate(
             session(
@@ -1019,6 +1654,37 @@ class DataFlowValidatorTests(unittest.TestCase):
             )
         )
         self.assertEqual(CheckStatus.PASS, result(report, "D3.fit").status)
+
+    def test_period_labels_drive_matching_visible_list(self):
+        report = DataFlowValidator().validate(
+            session(
+                "ui:【期間-年】→ 範圍 260101-000001~260812-100235 expected=2147",
+                "DT list reload range=260101-000001~260812-100235 rows=2147 ms=5 source=index",
+                "DT period list source=Year range=260101-000001~260812-100235 expected=2147 indexed=2147 visible=2147 ms=5",
+                "ui:【期間-月】→ 範圍 260801-000001~260812-100235 expected=147",
+                "DT list reload range=260801-000001~260812-100235 rows=147 ms=1 source=index",
+                "DT period list source=Month range=260801-000001~260812-100235 expected=147 indexed=147 visible=147 ms=1",
+                "ui:【期間-日】→ 範圍 260812-080001~260812-100235 expected=7",
+                "DT list reload range=260812-080001~260812-100235 rows=7 ms=0 source=index",
+                "DT period list source=Day range=260812-080001~260812-100235 expected=7 indexed=7 visible=7 ms=0",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "D4.period-list").status,
+        )
+
+    def test_period_list_fails_when_visible_count_is_stale(self):
+        report = DataFlowValidator().validate(
+            session(
+                "ui:【期間-日】→ 範圍 260812-080001~260812-100235 expected=7",
+                "DT period list source=Day range=260812-080001~260812-100235 expected=7 indexed=7 visible=2147 ms=0",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "D4.period-list").status,
+        )
 
     def test_report_single_fit_accepts_reentrant_paint_before_final_intent(self):
         report = DataFlowValidator().validate(
@@ -1298,6 +1964,8 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
         report = LiveFlowValidator().validate(
             session(
                 "background capture begin output=disabled",
+                "background capture waiting head-probe timeoutMs=4500",
+                "capture head guard path=verified-standby cams=1,2 aligned=True",
                 "capture gate open cams=2 warm=True",
                 "capture first-set ready path=verified-standby cams=1,2 aligned=True",
                 "background capture sampling start duration=3s",
@@ -1312,6 +1980,20 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.PASS,
+            result(report, "F8.background-capture").status,
+        )
+
+    def test_background_capture_without_admission_evidence_fails(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "background capture begin output=disabled",
+                "background capture sampling start duration=3s",
+                "background capture sampling complete durationMs=3001 frames=cam1:30",
+                "background capture end output=disabled result=ok",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
             result(report, "F8.background-capture").status,
         )
 
@@ -1700,6 +2382,30 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
             CheckStatus.FAIL, result(report, "F2.waterfall-bootstrap").status
         )
 
+    def test_waterfall_first_band_requires_every_expected_camera(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "WF band first generation=16 seq=0 cams=2 expected=1,2 "
+                "ticks=1002~1002 startRow=0 height=3000 reason=complete",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "F2.waterfall-first-band").status,
+        )
+
+    def test_waterfall_first_band_complete_camera_set_passes(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "WF band first generation=16 seq=0 cams=1,2 expected=1,2 "
+                "ticks=1000~1002 startRow=0 height=3000 reason=complete",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "F2.waterfall-first-band").status,
+        )
+
     def test_row_chart_without_main_image_presentation_fails(self):
         report = LiveFlowValidator().validate(
             session(
@@ -1709,6 +2415,22 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
         )
         self.assertEqual(
             CheckStatus.FAIL, result(report, "F2.row-presentation").status
+        )
+
+    def test_direction_remap_does_not_require_new_main_image(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "rowCurve present after=mainImage cams=2 mode=WF",
+                "LC row rowChart dir=BottomToTop n=100 total=10mm view 10~0 "
+                "dataPhys 0~5mm dataChart 0~5",
+                "ui:設定[hee_VerticalDirection]=TopToBottom",
+                "LC row rowView dir=TopToBottom n=-1 total=10mm view 0~10",
+                "LC row rowChart dir=TopToBottom n=100 total=10mm view 0~10 "
+                "dataPhys 0~5mm dataChart 0~5",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "F2.row-presentation").status
         )
 
     def test_initialization_ignores_later_height_reallocation_metrics(self):
@@ -1865,3 +2587,137 @@ class LiveStandbyFlowValidatorTests(unittest.TestCase):
             )
         )
         self.assertEqual(CheckStatus.FAIL, result(report, "F2.standby").status)
+
+    def test_live_column_range_stays_fixed_across_data_redraws(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.20~95.60",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.10~2400.10/view=20.10~2400.10 plot=1.20~95.60",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.10~2400.10/view=20.10~2400.10 plot=1.20~95.60",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.10~2400.10/view=20.10~2400.10 plot=1.20~95.60",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_jump_after_bootstrap_fails(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.20~95.60",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.10~2400.10/view=20.10~2400.10 plot=1.20~95.60",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=80.00~2460.00/view=80.00~2460.00 plot=3.50~97.90",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.10~2400.10/view=20.10~2400.10 plot=1.20~95.60",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_data_redraw_must_match_latest_view_sample(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-800.00~1550.00 viewY=5000.00~0.00",
+                "LC colRange source=view target=-800.00~1550.00 "
+                "axis=-750.00~1400.00/view=-750.00~1400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-800.00~1550.00 "
+                "axis=30.00~1450.00/view=30.00~1450.00 plot=1.50~93.50",
+                "LC colRange source=data target=-800.00~1550.00 "
+                "axis=30.00~1450.00/view=30.00~1450.00 plot=1.50~93.50",
+                "LC colRange source=data target=-800.00~1550.00 "
+                "axis=30.00~1450.00/view=30.00~1450.00 plot=1.50~93.50",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.FAIL,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_does_not_pair_across_capture_reset(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-65.00~2534.99 viewY=5000.00~0.00",
+                "LC colRange source=view target=-65.00~2534.99 "
+                "axis=-65.00~2534.99/view=-65.00~2534.99 plot=1.50~93.50",
+                "capture charts reset reason=start-grab",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=view target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+                "LC colRange source=data target=-65.00~2534.99 "
+                "axis=-13.00~2366.00/view=-13.00~2366.00 plot=1.50~93.50",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_can_change_by_wheel_without_data_reset(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "capture gate open cams=2 warm=True",
+                "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
+                "LC colRange source=view target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC mainRange viewX=200.00~1200.00 viewY=3500.00~500.00",
+                "LC colRange source=view target=200.00~1200.00 "
+                "axis=215.00~1135.00/view=215.00~1135.00 plot=1.50~93.50",
+                "LC colRange source=data target=200.00~1200.00 "
+                "axis=215.00~1135.00/view=215.00~1135.00 plot=1.50~93.50",
+                "LC colRange source=data target=200.00~1200.00 "
+                "axis=215.00~1135.00/view=215.00~1135.00 plot=1.50~93.50",
+                "LC colRange source=data target=200.00~1200.00 "
+                "axis=215.00~1135.00/view=215.00~1135.00 plot=1.50~93.50",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_old_trace_is_not_covered(self):
+        report = LiveFlowValidator().validate(session("LC row rowView dir=TopToBottom"))
+        self.assertEqual(
+            CheckStatus.NOT_COVERED,
+            result(report, "F2.column-range-stability").status,
+        )
+
+    def test_live_column_range_outside_capture_is_not_covered(self):
+        report = LiveFlowValidator().validate(
+            session(
+                "LC mainRange viewX=-10.00~2510.00 viewY=5000.00~0.00",
+                "LC colRange source=view target=-10.00~2510.00 "
+                "axis=-10.00~2510.00/view=-10.00~2510.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+                "LC colRange source=data target=-10.00~2510.00 "
+                "axis=20.00~2400.00/view=20.00~2400.00 plot=1.50~93.50",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.NOT_COVERED,
+            result(report, "F2.column-range-stability").status,
+        )

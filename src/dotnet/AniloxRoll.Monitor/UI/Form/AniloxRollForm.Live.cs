@@ -139,6 +139,33 @@ namespace AniloxRoll.Monitor.Forms
                     return false;
                 }
 
+                _captureStartCommitted = false;
+                int firstSetTimeoutMs =
+                    _liveCameraManager.GetCaptureFirstSetTimeoutMs();
+                if (!_liveCameraManager.OpenCaptureGate())
+                {
+                    _liveCameraManager.StopGrab();
+                    LightTurnOff();
+                    UpdateGrabButton(false);
+                    return false;
+                }
+                UpdateGrabButton(true);
+
+                bool headProbeReady =
+                    await _liveCameraManager.WaitForCaptureHeadProbeReadyAsync(
+                        firstSetTimeoutMs);
+                if (!headProbeReady || !_liveCameraManager.IsLiveGrabbing)
+                {
+                    FlowTrace.Log(
+                        $"capture start deferred reason=head-probe-not-ready " +
+                        $"timeoutMs={firstSetTimeoutMs}");
+                    if (_liveCameraManager.IsLiveGrabbing)
+                        _liveCameraManager.StopGrab();
+                    LightTurnOff();
+                    UpdateGrabButton(false);
+                    return false;
+                }
+
                 _currentGrabId = _inspectionLogService.NextGrabId();
                 DateTime captureDate = DateTime.Now;
                 _currentGrabCaptureDate = captureDate;
@@ -155,8 +182,10 @@ namespace AniloxRoll.Monitor.Forms
                 string csvPath = string.IsNullOrWhiteSpace(captureRoot)
                     ? "(empty)" : CaptureStoragePaths.DailyCsv(captureRoot, captureDate);
                 FlowTrace.Log($"capture plan grab={_currentGrabId} root={captureRoot} imageDir={imageDir} csv={csvPath} " +
-                    $"archive={_currentGrabId}{CaptureArchiveStore.Extension} assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r " +
-                    $"preview=1920x1080x3 scale={InspectionEngineConfig.DefaultSaveResizeScale}");
+                    $"archive={_currentGrabId}{CaptureArchiveStore.Extension} " +
+                    $"assets=raw|proc_c|proc_r|hessian_c|hessian_r|mean_c|max_c|mean_r|max_r " +
+                    $"preview=1920x1080x3 scale={InspectionEngineConfig.DefaultSaveResizeScale} " +
+                    $"hessianScale={InspectionEngineConfig.DefaultHessianStandardMapScale}");
 
                 int configuredLimitSeconds = Math.Max(
                     1,
@@ -178,18 +207,21 @@ namespace AniloxRoll.Monitor.Forms
                     heightLimitRows,
                     _currentGrabId);
 
-                if (!_liveCameraManager.OpenCaptureGate())
+                if (!_liveCameraManager.CommitCaptureOutput())
                 {
                     _captureStopCoordinator.Cancel();
+                    _captureLayouts.TryRemove(_currentGrabId, out _);
                     _liveCameraManager.StopGrab();
+                    await CleanupAbortedCaptureOutputsAsync(
+                        _currentGrabId,
+                        _currentGrabCaptureDate,
+                        "output-commit-rejected");
+                    _currentGrabId = string.Empty;
                     LightTurnOff();
                     UpdateGrabButton(false);
                     return false;
                 }
-                UpdateGrabButton(true);
 
-                int firstSetTimeoutMs =
-                    _liveCameraManager.GetCaptureFirstSetTimeoutMs();
                 bool firstSetReady =
                     await _liveCameraManager.WaitForCaptureFirstSetReadyAsync(
                         firstSetTimeoutMs);
@@ -215,6 +247,7 @@ namespace AniloxRoll.Monitor.Forms
                     return false;
                 }
 
+                _captureStartCommitted = true;
                 if (activateTimeAfterFirstSet)
                     _captureStopCoordinator.ActivateTimeAfterFirstSet();
             }
@@ -226,22 +259,34 @@ namespace AniloxRoll.Monitor.Forms
                 _ = Task.Run(() => LightTurnOff());   // 序列埠寫入不佔 UI（[UiStack] 抓到停止時卡在 SerialStream.Write）
                 string completedGrabId = _currentGrabId;
                 DateTime completedCaptureDate = _currentGrabCaptureDate;
+                bool captureCommitted = _captureStartCommitted;
+                _captureStartCommitted = false;
+                _currentGrabId = string.Empty;
                 CaptureLayoutSnapshot finalLayout =
                     CaptureLayoutSnapshot.FromSettings(
                         completedGrabId, _settings, DateTime.Now);
-                if (finalLayout != null)
+                if (captureCommitted && finalLayout != null)
                 {
                     _captureLayouts[completedGrabId] = finalLayout;
                     _inspectionLogService?.WriteFinalLayout(
                         finalLayout, completedCaptureDate);
                 }
-                ApplyFinalCaptureLayout(finalLayout);
-                if (_settings?.EnableAutoCapture == true)
+                if (captureCommitted)
+                    ApplyFinalCaptureLayout(finalLayout);
+                if (captureCommitted && _settings?.EnableAutoCapture == true)
                     _ = FinalizeCaptureOutputsAsync(completedGrabId, completedCaptureDate);
-                else
+                else if (captureCommitted)
                 {
                     _captureLayouts.TryRemove(completedGrabId, out _);
                     TriggerRetentionAndFlagAsync();
+                }
+                else if (!string.IsNullOrWhiteSpace(completedGrabId))
+                {
+                    _captureLayouts.TryRemove(completedGrabId, out _);
+                    await CleanupAbortedCaptureOutputsAsync(
+                        completedGrabId,
+                        completedCaptureDate,
+                        "start-not-committed");
                 }
                 _muraExceedLatch[0] = _muraExceedLatch[1] = false;
                 _outputHealthService?.Resolve("MuraExceed.v");
@@ -258,6 +303,44 @@ namespace AniloxRoll.Monitor.Forms
         }
 
         /// <summary>狀態機只送 terminal intent；實際停止仍走共用命令，保留燈號、retention、MURA 與 IO 收尾。</summary>
+        private async Task CleanupAbortedCaptureOutputsAsync(
+            string grabId,
+            DateTime captureDate,
+            string reason)
+        {
+            const int saveDrainTimeoutMs = 30000;
+            try
+            {
+                bool drained = await _liveCameraManager.WaitForCaptureSavesAsync(
+                    grabId, saveDrainTimeoutMs);
+                if (!drained)
+                    throw new TimeoutException(
+                        $"Capture save drain exceeded {saveDrainTimeoutMs}ms.");
+
+                string captureRoot = _settings?.CaptureRootPath ?? string.Empty;
+                string archivePath = CaptureStoragePaths.GrabArchive(
+                    captureRoot, captureDate, grabId);
+                bool archiveDeleted = CaptureArchiveStore.DeleteArchive(archivePath);
+                int csvRowsDeleted = _inspectionLogService?.RemoveGrabRecords(
+                    grabId, captureDate) ?? 0;
+                FlowTrace.Log(
+                    $"capture output aborted grab={grabId} reason={reason} " +
+                    $"drained=True archiveDeleted={archiveDeleted} " +
+                    $"csvRowsDeleted={csvRowsDeleted}");
+            }
+            catch (Exception ex)
+            {
+                string error = ex.GetType().Name + ": " + ex.Message;
+                FlowTrace.Log(
+                    $"capture abort cleanup failed grab={grabId} reason={reason} " +
+                    $"error={error}");
+                _outputHealthService?.Report(
+                    "CaptureAbortCleanupFailure",
+                    OutputHealthSeverity.OutputFault,
+                    $"Capture {grabId} abort cleanup failed: {error}");
+            }
+        }
+
         private async void HandleCaptureStopRequested(
             CaptureStopRequest request)
         {
@@ -363,28 +446,95 @@ namespace AniloxRoll.Monitor.Forms
 
                 var columnMean = new float[CameraCount][];
                 var columnMax = new float[CameraCount][];
+                var rowMean = new float[CameraCount][];
+                var rowMax = new float[CameraCount][];
                 CsvConfigSnapshot captureConfig = BuildCaptureConfigSnapshot(grabId);
+                SingleGrabCurveSummary captureSummary = null;
+                GrabIdInfo captureInfo = null;
+                string alignmentMode = "none";
+                int captureCount = 0;
+                int mergedCaptureCount = 0;
                 CaptureArchivePreviewAtlasResult preview = await Task.Run(() =>
                 {
                     CaptureArchivePreviewAtlasResult result =
-                        CaptureArchiveStore.AddPreviewAtlasesToArchive(
+                        CapturePreviewAtlasCodec.AddToArchive(
                             archivePath,
                             previewMaxWidth,
                             previewMaxHeight,
-                            replaceExisting: true);
+                            replaceExisting: true,
+                            progress: null);
 
+                    var grouped = new Dictionary<int, List<string>>();
                     for (int camId = 1; camId <= CameraCount; camId++)
                     {
                         List<string> framePaths = CaptureArchiveStore.ListVirtualRawPaths(
                             archivePath, camId);
+                        if (framePaths.Count > 0)
+                            grouped[camId] = framePaths;
                         CurveMergeHelper.MergeCurves(
-                            framePaths, out columnMean[camId - 1], out columnMax[camId - 1]);
+                            framePaths,
+                            out columnMean[camId - 1],
+                            out columnMax[camId - 1],
+                            out int mergedForCamera,
+                            System.Threading.CancellationToken.None);
+                        mergedCaptureCount += mergedForCamera;
+                    }
+
+                    FrameAlignmentResult alignment = FrameTickIndex.ResolveAlignment(grouped);
+                    alignmentMode = alignment.Mode;
+                    captureCount = alignment.AllPaths.Count;
+                    for (int camId = 1; camId <= CameraCount; camId++)
+                    {
+                        if (!grouped.TryGetValue(camId, out List<string> framePaths))
+                            continue;
+                        List<string> aligned = alignment.ByCamera.TryGetValue(
+                            camId, out List<string> alignedPaths)
+                            ? alignedPaths
+                            : framePaths;
+                        CurveMergeHelper.MergeRowCurves(
+                            aligned, out rowMean[camId - 1], out rowMax[camId - 1]);
+                    }
+                    CurveMergeHelper.MergeRowCurvesOverlap(
+                        rowMean, rowMax, CameraCount,
+                        out float[] mergedRowMean, out float[] mergedRowMax);
+                    if (captureCount > 0 && mergedCaptureCount == captureCount)
+                    {
+                        captureInfo = BuildCaptureGrabInfo(
+                            grabId, alignment.AllPaths, captureDate);
+                        captureSummary = new SingleGrabCurveSummary(
+                            columnMean, columnMax,
+                            mergedRowMean, mergedRowMax,
+                            captureCount);
                     }
                     return result;
                 });
                 if (preview.FailedArchiveCount != 0 || preview.AtlasCount != 3)
                     throw new InvalidDataException(
                         $"預覽圖集不完整：atlas={preview.AtlasCount}/3 failed={preview.FailedArchiveCount}。");
+
+                var cacheWatch = Stopwatch.StartNew();
+                string summaryStatus = "skip-incomplete";
+                string peakIndexStatus = "skip-incomplete";
+                if (captureSummary != null && captureInfo != null)
+                {
+                    summaryStatus = SingleGrabCurveSummaryStore.QueueSave(
+                        captureRoot, captureInfo, CameraCount, captureSummary)
+                        ? "queued"
+                        : "failed";
+                    ColumnCurvePeakIndexResult cacheResult =
+                        ColumnCurvePeakIndex.BuildAndStoreSummaryProjection(
+                            captureRoot, captureInfo, captureConfig,
+                            captureSummary, CameraCount);
+                    peakIndexStatus = cacheResult.SummaryGrabCount == 1
+                        ? "ok"
+                        : "failed";
+                }
+                cacheWatch.Stop();
+                FlowTrace.Log(
+                    $"capture report cache grab={grabId} summary={summaryStatus} " +
+                    $"peakIndex={peakIndexStatus} captures={captureCount} " +
+                    $"merged={mergedCaptureCount} align={alignmentMode} " +
+                    $"ms={cacheWatch.ElapsedMilliseconds}");
 
                 _inspectionLogService?.AppendColumnCurveSummary(
                     grabId,
@@ -418,6 +568,35 @@ namespace AniloxRoll.Monitor.Forms
             {
                 _captureLayouts.TryRemove(grabId, out _);
             }
+        }
+
+        private static GrabIdInfo BuildCaptureGrabInfo(
+            string grabId, IEnumerable<string> paths, DateTime fallback)
+        {
+            DateTime earliest = DateTime.MaxValue;
+            DateTime latest = DateTime.MinValue;
+            if (paths != null)
+            {
+                foreach (string path in paths)
+                {
+                    string baseName = CaptureArchiveStore.IsVirtualPath(path)
+                        ? CaptureArchiveStore.GetVirtualBaseName(path)
+                        : Path.GetFileName(CaptureFileNaming.BaseFromImagePath(path));
+                    if (!InspectionCsvReader.TryParseTimestamp(
+                        baseName, out DateTime timestamp))
+                        continue;
+                    if (timestamp < earliest) earliest = timestamp;
+                    if (timestamp > latest) latest = timestamp;
+                }
+            }
+            if (earliest == DateTime.MaxValue || latest == DateTime.MinValue)
+                earliest = latest = fallback;
+            return new GrabIdInfo
+            {
+                GrabId = grabId,
+                Earliest = earliest,
+                Latest = latest
+            };
         }
 
         private CsvConfigSnapshot BuildCaptureConfigSnapshot(string grabId)
@@ -463,6 +642,27 @@ namespace AniloxRoll.Monitor.Forms
         /// </summary>
         // Mura 超標狀態（[0]=v,[1]=h；邊緣觸發 flow 留痕用，超標期間不洗版）
         private readonly bool[] _muraExceedLatch = new bool[2];
+        private readonly object _liveInspectionStimulusLock = new object();
+        private readonly bool[] _liveInspectionStimulusLogged = new bool[2];
+        private int _liveInspectionStimulusBrightness = -1;
+        private long _liveInspectionStimulusReadyAtTicks;
+        private string _lastLiveRowScaleTrace;
+        private string _lastLiveCurveAppliedTrace;
+
+        private void ArmLiveInspectionStimulusProbe(int brightness)
+        {
+            if (!FlowTrace.DvtEnabled) return;
+            lock (_liveInspectionStimulusLock)
+            {
+                _liveInspectionStimulusBrightness = brightness;
+                _liveInspectionStimulusReadyAtTicks = DateTime.UtcNow.AddMilliseconds(500).Ticks;
+                _liveInspectionStimulusLogged[0] = false;
+                _liveInspectionStimulusLogged[1] = false;
+            }
+            FlowTrace.Dvt(
+                $"live inspection stimulus armed brightness={brightness} settleMs=500 " +
+                "purpose=inspection-standard-surrogate");
+        }
 
         private void CheckLiveMura(float[] meanArr, float[] maxArr, string direction)
         {
@@ -483,13 +683,13 @@ namespace AniloxRoll.Monitor.Forms
             float thMean = direction == "h" ? _settings.ErrorValueMeanH : _settings.ErrorValueMeanV;
             float thMax  = direction == "h" ? _settings.ErrorValueMaxH  : _settings.ErrorValueMaxV;
 
-            ColumnCurveDisplayMode columnMode = direction == "v"
-                ? _settings.ColumnCurveMode
-                : ColumnCurveDisplayMode.Both;
+            ColumnCurveDisplayMode curveMode = _settings.ColumnCurveMode;
             ColumnFailureCause cause = ThresholdContext.EvaluateColumnFailureCause(
-                meanPeak, maxPeak, thMean, thMax, columnMode);
+                meanPeak, maxPeak, thMean, thMax, curveMode);
             bool exceed = cause != ColumnFailureCause.None;
             int di = direction == "h" ? 1 : 0;
+            LogLiveInspectionStimulusSample(
+                di, direction, meanPeak, maxPeak, thMean, thMax, curveMode, exceed);
             if (exceed != _muraExceedLatch[di])   // 邊緣觸發：進入/離開超標各記一行
             {
                 _muraExceedLatch[di] = exceed;
@@ -530,6 +730,48 @@ namespace AniloxRoll.Monitor.Forms
             }
         }
 
+        /// <summary>
+        /// DVT 專用的檢測標準替代刺激樣本；光源亮暗只驗接線與公式，不代表真實 Mura。
+        /// </summary>
+        private void LogLiveInspectionStimulusSample(
+            int directionIndex,
+            string direction,
+            float meanPeak,
+            float maxPeak,
+            float thresholdMean,
+            float thresholdMax,
+            ColumnCurveDisplayMode mode,
+            bool exceed)
+        {
+            if (!FlowTrace.DvtEnabled) return;
+
+            int brightness;
+            lock (_liveInspectionStimulusLock)
+            {
+                if (_liveInspectionStimulusBrightness < 0 ||
+                    DateTime.UtcNow.Ticks < _liveInspectionStimulusReadyAtTicks ||
+                    _liveInspectionStimulusLogged[directionIndex])
+                    return;
+
+                _liveInspectionStimulusLogged[directionIndex] = true;
+                brightness = _liveInspectionStimulusBrightness;
+            }
+
+            FlowTrace.Dvt(string.Format(
+                CultureInfo.InvariantCulture,
+                "live inspection stimulus brightness={0} direction={1} " +
+                "mean={2:F4} max={3:F4} threshold={4:F4}/{5:F4} " +
+                "mode={6} verdict={7} source=light-surrogate-not-mura",
+                brightness,
+                direction == "h" ? "row" : "col",
+                meanPeak,
+                maxPeak,
+                thresholdMean,
+                thresholdMax,
+                mode,
+                exceed ? "X" : "O"));
+        }
+
         /// <summary>Mura 超標的畫面警告（callback 執行緒 → UI）：lblIoDoMura 亮並**閂鎖到該次檢測結束**
         /// （與 DO_MURA 同語意：latch 非脈衝；清除時機＝grab 停止＝FSM 回 Idle 的無 IO 等價）。
         /// 與 IO 輸出解耦——無 IO 硬體也看得到；IO 連線時 500ms snapshot 照 DO 實況刷（DO 同為 latch，一致）。</summary>
@@ -553,6 +795,7 @@ namespace AniloxRoll.Monitor.Forms
         // （overview 立即跟隨 + 500ms 重畫沿用同範圍 → 不閃回原點）。NaN=非 ImageCanvas 即時狀態。
         private double _liveViewLeftMm = double.NaN, _liveViewRightMm = double.NaN;
         private double _liveViewTopMm = double.NaN, _liveViewBotMm = double.NaN;
+        private string _liveLastMainRangeState;
 
         private bool ShouldFlipDisplayVertical()
             => GetVerticalDisplayDirection() == VerticalDisplayDirection.BottomToTop;
@@ -570,6 +813,7 @@ namespace AniloxRoll.Monitor.Forms
             bool wasReady = !double.IsNaN(_liveViewLeftMm) && _liveViewLeftMm < _liveViewRightMm;
             _liveViewLeftMm = leftMm; _liveViewRightMm = rightMm;     // 供 overview provider 沿用（不閃）
             _liveViewTopMm = topMm; _liveViewBotMm = botMm;
+            LogLiveMainRange(leftMm, rightMm, topMm, botMm);
             _liveRowSync?.SetViewRange(topMm, botMm);
 
             bool nowReady = !double.IsNaN(leftMm) && leftMm < rightMm;
@@ -584,8 +828,33 @@ namespace AniloxRoll.Monitor.Forms
             {
                 _liveOverviewHelper?.UpdateViewRange(leftMm, rightMm); // 已有資料 → 即時跟隨（500ms 重畫用同值不閃）
             }
+            if (nowReady)
+                LogLiveColumnRange("view");
             if (swVr.ElapsedMilliseconds > 50)
                 FlowTrace.Log($"[UiSlow] LiveViewRangeSync {swVr.ElapsedMilliseconds}ms");
+        }
+
+        private void LogLiveMainRange(double leftMm, double rightMm, double topMm, double botMm)
+        {
+            string state = $"viewX={leftMm:F2}~{rightMm:F2} viewY={topMm:F2}~{botMm:F2}";
+            if (string.Equals(_liveLastMainRangeState, state, StringComparison.Ordinal)) return;
+            _liveLastMainRangeState = state;
+            FlowTrace.Dvt($"LC mainRange {state}");
+        }
+
+        private void LogLiveColumnRange(string source)
+        {
+            if (chartLiveColumn == null || chartLiveColumn.IsDisposed ||
+                chartLiveColumn.ChartAreas.Count == 0) return;
+            var area = chartLiveColumn.ChartAreas[0];
+            var axis = area.AxisX;
+            FlowTrace.Dvt(
+                $"LC colRange source={source} " +
+                $"target={_liveViewLeftMm:F2}~{_liveViewRightMm:F2} " +
+                $"axis={axis.Minimum:F2}~{axis.Maximum:F2}/" +
+                $"view={axis.ScaleView.ViewMinimum:F2}~{axis.ScaleView.ViewMaximum:F2} " +
+                $"plot={area.InnerPlotPosition.X:F2}~" +
+                $"{area.InnerPlotPosition.Right:F2}");
         }
 
         private bool TryApplyLiveImageCanvasRowViewRange()
@@ -610,14 +879,24 @@ namespace AniloxRoll.Monitor.Forms
             return _liveRowSync?.UpdateData(mean, max, requireViewRange) ?? true;
         }
 
-        private void OnLiveCurveData(int camId, float[] meanArr, float[] maxArr)
+        private void OnLiveCurveData(
+            int camId,
+            float[] meanArr,
+            float[] maxArr,
+            float frameHessianMaxFactor)
         {
             // 快取每台相機最新曲線（callback 執行緒，只是 ref 賦值）
             int cameraIndex = camId - 1;
             if (cameraIndex >= 0 && cameraIndex < CameraCount)
             {
-                _liveCurveMean[cameraIndex] = meanArr;
-                _liveCurveMax[cameraIndex]  = maxArr;
+                _liveCurveRawMean[cameraIndex] = meanArr;
+                _liveCurveRawMax[cameraIndex] = maxArr;
+                _liveCurveCaptureHm[cameraIndex] = frameHessianMaxFactor;
+                float currentColumnFactor = (float)_settings.HessianMaxFactorV;
+                _liveCurveMean[cameraIndex] = HessianRescaleHelper.CloneAndRescale1D(
+                    meanArr, frameHessianMaxFactor, currentColumnFactor);
+                _liveCurveMax[cameraIndex] = HessianRescaleHelper.CloneAndRescale1D(
+                    maxArr, frameHessianMaxFactor, currentColumnFactor);
                 // M8: memory barrier 確保 UI thread 透過 volatile _liveOverviewDirty 讀到 dirty=true 時，
                 // array reference 寫入已完成（避免讀到舊指標）
                 System.Threading.Interlocked.MemoryBarrier();
@@ -625,20 +904,58 @@ namespace AniloxRoll.Monitor.Forms
             }
 
             // Live Mura 判斷（callback 執行緒，所有相機都檢查）
-            CheckLiveMura(meanArr, maxArr, "v");
+            CheckLiveMura(
+                cameraIndex >= 0 && cameraIndex < CameraCount
+                    ? _liveCurveMean[cameraIndex] : meanArr,
+                cameraIndex >= 0 && cameraIndex < CameraCount
+                    ? _liveCurveMax[cameraIndex] : maxArr,
+                "v");
             // 單台欄 chart（chartLiveColumn 舊版）已刪除：全覽圖（接位後的 chartLiveColumn）
             // 由 _liveOverviewDirty + UpdateOverviewChart 路徑更新（boundary 唯一歸屬、與影像對齊）。
         }
 
-        private void OnLiveRowCurveData(int camId, float[] meanArr, float[] maxArr)
+        private void OnLiveRowCurveData(
+            int camId,
+            float[] meanArr,
+            float[] maxArr,
+            float frameHessianMaxFactor)
         {
+            float currentRowFactor = (float)_settings.HessianMaxFactorH;
+            lock (_pendingLiveRowCurveLock)
+            {
+                _liveRowRawMean[camId] = meanArr;
+                _liveRowRawMax[camId] = maxArr;
+                _liveRowCaptureHm[camId] = frameHessianMaxFactor;
+            }
+            float[] neutralMean = HessianRescaleHelper.CloneAndRescale1D(
+                meanArr, frameHessianMaxFactor, 1f);
+            float[] neutralMax = HessianRescaleHelper.CloneAndRescale1D(
+                maxArr, frameHessianMaxFactor, 1f);
+            float[] displayMean = HessianRescaleHelper.CloneAndRescale1D(
+                meanArr, frameHessianMaxFactor, currentRowFactor);
+            float[] displayMax = HessianRescaleHelper.CloneAndRescale1D(
+                maxArr, frameHessianMaxFactor, currentRowFactor);
+            string scaleTrace = string.Format(
+                CultureInfo.InvariantCulture,
+                "captureHm={0:F4} rowHm={1:F4} ratio={2:F4}",
+                frameHessianMaxFactor,
+                currentRowFactor,
+                HessianRescaleHelper.RawCurveToDisplayScale(
+                    frameHessianMaxFactor, currentRowFactor));
+            if (FlowTrace.DvtEnabled && !string.Equals(
+                _lastLiveRowScaleTrace, scaleTrace, StringComparison.Ordinal))
+            {
+                _lastLiveRowScaleTrace = scaleTrace;
+                FlowTrace.Dvt("live row normalize " + scaleTrace);
+            }
+
             // Live Mura 判斷（列方向）
-            CheckLiveMura(meanArr, maxArr, "h");
+            CheckLiveMura(displayMean, displayMax, "h");
 
             lock (_pendingLiveRowCurveLock)
             {
-                _pendingLiveRowMean[camId] = meanArr;
-                _pendingLiveRowMax[camId] = maxArr;
+                _pendingLiveRowNeutralMean[camId] = neutralMean;
+                _pendingLiveRowNeutralMax[camId] = neutralMax;
             }
         }
 
@@ -655,8 +972,8 @@ namespace AniloxRoll.Monitor.Forms
             {
                 lock (_pendingLiveRowCurveLock)
                 {
-                    _pendingLiveRowMean.Clear();
-                    _pendingLiveRowMax.Clear();
+                    _pendingLiveRowNeutralMean.Clear();
+                    _pendingLiveRowNeutralMax.Clear();
                 }
                 return;
             }
@@ -665,22 +982,28 @@ namespace AniloxRoll.Monitor.Forms
             Dictionary<int, float[]> readyMax;
             lock (_pendingLiveRowCurveLock)
             {
-                if (_pendingLiveRowMean.Count == 0) return;
-                readyMean = new Dictionary<int, float[]>(_pendingLiveRowMean);
-                readyMax = new Dictionary<int, float[]>(_pendingLiveRowMax);
-                _pendingLiveRowMean.Clear();
-                _pendingLiveRowMax.Clear();
+                if (_pendingLiveRowNeutralMean.Count == 0) return;
+                readyMean = new Dictionary<int, float[]>(_pendingLiveRowNeutralMean);
+                readyMax = new Dictionary<int, float[]>(_pendingLiveRowNeutralMax);
+                _pendingLiveRowNeutralMean.Clear();
+                _pendingLiveRowNeutralMax.Clear();
             }
 
             _liveRowPresentationCameraCount = readyMean.Count;
+            float rowFactor = (float)_settings.HessianMaxFactorH;
             var swRow = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 for (int camId = 1; camId <= CameraCount; camId++)
                 {
-                    if (!readyMean.TryGetValue(camId, out float[] meanArr)) continue;
-                    if (!readyMax.TryGetValue(camId, out float[] maxArr)) continue;
-                    OnLiveRowCurveDataUi(camId, meanArr, maxArr);
+                    if (!readyMean.TryGetValue(camId, out float[] neutralMean)) continue;
+                    if (!readyMax.TryGetValue(camId, out float[] neutralMax)) continue;
+                    float[] displayMean = HessianRescaleHelper.CloneAndRescale1D(
+                        neutralMean, 1f, rowFactor);
+                    float[] displayMax = HessianRescaleHelper.CloneAndRescale1D(
+                        neutralMax, 1f, rowFactor);
+                    OnLiveRowCurveDataUi(
+                        camId, displayMean, displayMax, neutralMean, neutralMax);
                 }
             }
             finally
@@ -697,13 +1020,18 @@ namespace AniloxRoll.Monitor.Forms
                 $"mode={(_settings?.he_MainDisplay == MainDisplayMode.Waterfall ? "WF" : "IC")}");
         }
 
-        private void OnLiveRowCurveDataUi(int camId, float[] meanArr, float[] maxArr)
+        private void OnLiveRowCurveDataUi(
+            int camId,
+            float[] displayMean,
+            float[] displayMax,
+            float[] neutralMean,
+            float[] neutralMax)
         {
             if (_liveRowDisplay == null) return;
 
             if (_settings?.he_MainDisplay == MainDisplayMode.Waterfall)
             {
-                UpdateLiveWaterfallRowChart(camId, meanArr, maxArr);
+                UpdateLiveWaterfallRowChart(camId, neutralMean, neutralMax);
                 return;
             }
 
@@ -713,8 +1041,8 @@ namespace AniloxRoll.Monitor.Forms
             if (isGlobal)
             {
                 // 全域模式：快取每台相機資料，合併後更新（mean 取 mean, max 取 max）
-                _liveRowMeanCache[camId] = meanArr;
-                _liveRowMaxCache[camId]  = maxArr;
+                _liveRowMeanCache[camId] = displayMean;
+                _liveRowMaxCache[camId]  = displayMax;
                 if (!TryMergeLiveRowCurve(out float[] mergedMean, out float[] mergedMax)) return;
                 UpdateLiveRowDataAndViewRange(mergedMean, mergedMax);
             }
@@ -722,7 +1050,7 @@ namespace AniloxRoll.Monitor.Forms
             {
                 // 合圖未啟用（啟用失敗/尚未啟用）：只顯示選中相機
                 if (camId != _liveCameraManager.SelectedMainCameraId) return;
-                UpdateLiveRowDataAndViewRange(meanArr, maxArr);
+                UpdateLiveRowDataAndViewRange(displayMean, displayMax);
             }
         }
 
@@ -762,9 +1090,7 @@ namespace AniloxRoll.Monitor.Forms
             _liveRowSync?.ClearPending();
             _waterfallRowMeanPending.Clear();
             _waterfallRowMaxPending.Clear();
-            _waterfallRowMean = null;
-            _waterfallRowMax = null;
-            _waterfallRowWrite = 0;
+            _waterfallRowCurves.Reset();
         }
 
         private void ResetLiveChartsForDisplayTransition()
@@ -772,8 +1098,11 @@ namespace AniloxRoll.Monitor.Forms
             ResetLiveWaterfallRowChart();
             lock (_pendingLiveRowCurveLock)
             {
-                _pendingLiveRowMean.Clear();
-                _pendingLiveRowMax.Clear();
+                _pendingLiveRowNeutralMean.Clear();
+                _pendingLiveRowNeutralMax.Clear();
+                _liveRowRawMean.Clear();
+                _liveRowRawMax.Clear();
+                _liveRowCaptureHm.Clear();
             }
             _liveRowMeanCache.Clear();
             _liveRowMaxCache.Clear();
@@ -781,6 +1110,9 @@ namespace AniloxRoll.Monitor.Forms
             {
                 _liveCurveMean[i] = null;
                 _liveCurveMax[i] = null;
+                _liveCurveRawMean[i] = null;
+                _liveCurveRawMax[i] = null;
+                _liveCurveCaptureHm[i] = 0f;
             }
             _liveOverviewDirty = false;
             _liveOverviewHelper?.Clear();
@@ -789,13 +1121,190 @@ namespace AniloxRoll.Monitor.Forms
             _liveRowPresentationCameraCount = 0;
         }
 
+        private void ApplyLiveInspectionSettings(string settingName)
+        {
+            _liveCameraManager?.SetHessianDisplayFactors(
+                _settings.HessianMaxFactorV,
+                _settings.HessianMaxFactorH);
+            _liveOverviewHelper?.SetThresholds(
+                _settings.ErrorValueMeanV, _settings.ErrorValueMaxV);
+            _liveOverviewHelper?.SetVisibleMetrics(
+                _settings.ShowCurveMean, _settings.ShowCurveMax);
+            _liveRowDisplay?.SetThresholds(
+                _settings.ErrorValueMeanH, _settings.ErrorValueMaxH);
+            _liveRowDisplay?.SetVisibleMetrics(
+                _settings.ShowCurveMean, _settings.ShowCurveMax);
+
+            bool columnNormalizationChanged =
+                settingName == nameof(InspectionSettings.dc_HessianMaxFactorV);
+            bool rowNormalizationChanged =
+                settingName == nameof(InspectionSettings.dd_HessianMaxFactorH);
+            bool normalizationChanged =
+                columnNormalizationChanged || rowNormalizationChanged;
+            string action = normalizationChanged ? "normalization-latest" : "refresh";
+            if (normalizationChanged)
+                ScheduleLiveNormalizationRefresh(settingName);
+
+            FlowTrace.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "live inspection apply setting={0} hm={1:F4}/{2:F4} " +
+                "thresholdC={3:F4}/{4:F4} thresholdR={5:F4}/{6:F4} " +
+                "mode={7} direction={8} action={9}",
+                settingName,
+                _settings.HessianMaxFactorV,
+                _settings.HessianMaxFactorH,
+                _settings.ErrorValueMeanV,
+                _settings.ErrorValueMaxV,
+                _settings.ErrorValueMeanH,
+                _settings.ErrorValueMaxH,
+                _settings.ColumnCurveMode,
+                _settings.RidgeDir,
+                action));
+        }
+
+        private void ScheduleLiveNormalizationRefresh(string settingName)
+        {
+            _pendingLiveNormalizationSetting = settingName;
+            _liveNormalizationGeneration++;
+            if (_liveNormalizationTimer == null)
+            {
+                _liveNormalizationTimer = new System.Windows.Forms.Timer { Interval = 80 };
+                _liveNormalizationTimer.Tick += (sender, args) =>
+                {
+                    _liveNormalizationTimer.Stop();
+                    ApplySettledLiveNormalization();
+                };
+            }
+            _liveNormalizationTimer.Stop();
+            _liveNormalizationTimer.Start();
+        }
+
+        private void ApplySettledLiveNormalization()
+        {
+            string settingName = _pendingLiveNormalizationSetting ?? string.Empty;
+            int generation = _liveNormalizationGeneration;
+            float columnFactor = (float)_settings.HessianMaxFactorV;
+            float rowFactor = (float)_settings.HessianMaxFactorH;
+            float rowMeanPeak = 0f;
+            float rowMaxPeak = 0f;
+
+            for (int i = 0; i < CameraCount; i++)
+            {
+                float[] rawMean = _liveCurveRawMean[i];
+                float[] rawMax = _liveCurveRawMax[i];
+                float captureHm = _liveCurveCaptureHm[i];
+                if (rawMean == null || rawMax == null || captureHm <= 0f) continue;
+                _liveCurveMean[i] = HessianRescaleHelper.CloneAndRescale1D(
+                    rawMean, captureHm, columnFactor);
+                _liveCurveMax[i] = HessianRescaleHelper.CloneAndRescale1D(
+                    rawMax, captureHm, columnFactor);
+            }
+            _liveOverviewDirty = true;
+            LiveOverviewTimer_Tick(null, EventArgs.Empty);
+
+            string rowAction = "none";
+            int rowWriteBefore = _waterfallRowCurves.WritePosition;
+            if (!IsBgPreviewActive &&
+                _settings?.he_MainDisplay == MainDisplayMode.Waterfall)
+            {
+                _waterfallRowCurves.Rescale(rowFactor);
+                if (_waterfallRowCurves.HasData)
+                {
+                    UpdateLiveRowDataAndViewRange(
+                        _waterfallRowCurves.Mean, _waterfallRowCurves.Max);
+                    rowMeanPeak = FindCurvePeakNormalized(_waterfallRowCurves.Mean);
+                    rowMaxPeak = FindCurvePeakNormalized(_waterfallRowCurves.Max);
+                }
+                rowAction = "rescale-current";
+            }
+            else if (!IsBgPreviewActive)
+            {
+                Dictionary<int, float[]> rawMeanByCamera;
+                Dictionary<int, float[]> rawMaxByCamera;
+                Dictionary<int, float> captureHmByCamera;
+                lock (_pendingLiveRowCurveLock)
+                {
+                    rawMeanByCamera = new Dictionary<int, float[]>(_liveRowRawMean);
+                    rawMaxByCamera = new Dictionary<int, float[]>(_liveRowRawMax);
+                    captureHmByCamera = new Dictionary<int, float>(_liveRowCaptureHm);
+                }
+
+                foreach (KeyValuePair<int, float[]> item in rawMeanByCamera)
+                {
+                    int camId = item.Key;
+                    if (!rawMaxByCamera.TryGetValue(camId, out float[] rawMax) ||
+                        !captureHmByCamera.TryGetValue(camId, out float captureHm) ||
+                        captureHm <= 0f)
+                        continue;
+                    float[] displayMean = HessianRescaleHelper.CloneAndRescale1D(
+                        item.Value, captureHm, rowFactor);
+                    float[] displayMax = HessianRescaleHelper.CloneAndRescale1D(
+                        rawMax, captureHm, rowFactor);
+                    OnLiveRowCurveDataUi(camId, displayMean, displayMax, null, null);
+                    rowMeanPeak = Math.Max(rowMeanPeak, FindCurvePeakNormalized(displayMean));
+                    rowMaxPeak = Math.Max(rowMaxPeak, FindCurvePeakNormalized(displayMax));
+                }
+                rowAction = "replace-current";
+            }
+            _lastLiveRowScaleTrace = null;
+            int rowWriteAfter = _waterfallRowCurves.WritePosition;
+
+            string actualTrace = string.Format(
+                CultureInfo.InvariantCulture,
+                "setting={0} generation={1} hm={2:F4}/{3:F4} " +
+                "colMeanPeak={4:F4} colMaxPeak={5:F4} " +
+                "rowMeanPeak={6:F4} rowMaxPeak={7:F4} " +
+                "rowAction={8} rowWrite={9}->{10}",
+                settingName,
+                generation,
+                columnFactor,
+                rowFactor,
+                FindCurvePeakNormalized(_liveCurveMean),
+                FindCurvePeakNormalized(_liveCurveMax),
+                rowMeanPeak,
+                rowMaxPeak,
+                rowAction,
+                rowWriteBefore,
+                rowWriteAfter);
+            if (!string.Equals(_lastLiveCurveAppliedTrace, actualTrace, StringComparison.Ordinal))
+            {
+                _lastLiveCurveAppliedTrace = actualTrace;
+                FlowTrace.Dvt("live curve applied " + actualTrace);
+            }
+        }
+
+        private static float FindCurvePeakNormalized(IEnumerable<float[]> curves)
+        {
+            float peak = 0f;
+            if (curves == null) return peak;
+            foreach (float[] curve in curves)
+            {
+                if (curve == null) continue;
+                for (int i = 0; i < curve.Length; i++)
+                    if (curve[i] > peak) peak = curve[i];
+            }
+            return peak / 255f;
+        }
+
+        private static float FindCurvePeakNormalized(float[] curve)
+        {
+            float peak = 0f;
+            if (curve == null) return peak;
+            for (int i = 0; i < curve.Length; i++)
+                if (curve[i] > peak) peak = curve[i];
+            return peak / 255f;
+        }
+
         private void ClearLiveRowChartForBackgroundPreview()
         {
             ResetLiveWaterfallRowChart();
             lock (_pendingLiveRowCurveLock)
             {
-                _pendingLiveRowMean.Clear();
-                _pendingLiveRowMax.Clear();
+                _pendingLiveRowNeutralMean.Clear();
+                _pendingLiveRowNeutralMax.Clear();
+                _liveRowRawMean.Clear();
+                _liveRowRawMax.Clear();
+                _liveRowCaptureHm.Clear();
             }
             _liveRowMeanCache.Clear();
             _liveRowMaxCache.Clear();
@@ -803,20 +1312,23 @@ namespace AniloxRoll.Monitor.Forms
             FlowTrace.Log("background preview rowChart clear");
         }
 
-        private void UpdateLiveWaterfallRowChart(int camId, float[] meanArr, float[] maxArr)
+        private void UpdateLiveWaterfallRowChart(
+            int camId,
+            float[] neutralMean,
+            float[] neutralMax)
         {
-            if (meanArr == null || meanArr.Length == 0 || _liveRowDisplay == null) return;
+            if (neutralMean == null || neutralMean.Length == 0 || _liveRowDisplay == null) return;
 
             bool isGlobal = _liveCameraManager?.IsGlobalMergeActive == true;
             if (!isGlobal)
             {
                 if (camId != _liveCameraManager.SelectedMainCameraId) return;
-                AppendLiveWaterfallRowBand(meanArr, maxArr);
+                AppendLiveWaterfallRowBand(neutralMean, neutralMax);
                 return;
             }
 
-            _waterfallRowMeanPending[camId] = meanArr;
-            _waterfallRowMaxPending[camId] = maxArr;
+            _waterfallRowMeanPending[camId] = neutralMean;
+            _waterfallRowMaxPending[camId] = neutralMax;
 
             int expected = Math.Max(1, _liveCameraManager?.ConnectedCameraCount ?? CameraCount);
             if (_waterfallRowMeanPending.Count < expected) return;
@@ -837,39 +1349,20 @@ namespace AniloxRoll.Monitor.Forms
             AppendLiveWaterfallRowBand(mergedMean, mergedMax);
         }
 
-        private void AppendLiveWaterfallRowBand(float[] meanBand, float[] maxBand)
+        private void AppendLiveWaterfallRowBand(float[] neutralMeanBand, float[] neutralMaxBand)
         {
             int capacity = _settings?.ImageView?.WaterfallTotalHeight ?? InspectionDefaults.WaterfallTotalHeight;
             capacity = Math.Max(1000, capacity);
-            if (_waterfallRowMean == null || _waterfallRowMean.Length != capacity)
-            {
-                _waterfallRowMean = new float[capacity];
-                _waterfallRowMax = new float[capacity];
-                _waterfallRowWrite = 0;
-            }
-
-            int bandLen = Math.Min(meanBand.Length, capacity);
             bool ring = (_settings?.ImageView?.WaterfallFullMode ?? InspectionDefaults.WaterfallFullMode) == WaterfallFullMode.Ring;
-            if (!ring && _waterfallRowWrite + bandLen > capacity)
-            {
-                Array.Clear(_waterfallRowMean, 0, _waterfallRowMean.Length);
-                Array.Clear(_waterfallRowMax, 0, _waterfallRowMax.Length);
-                _waterfallRowWrite = 0;
-            }
+            _waterfallRowCurves.Append(
+                neutralMeanBand,
+                neutralMaxBand,
+                capacity,
+                ring,
+                (float)_settings.HessianMaxFactorH);
 
-            for (int i = 0; i < bandLen; i++)
-            {
-                int dst = ring ? (_waterfallRowWrite + i) % capacity : _waterfallRowWrite + i;
-                if (dst < 0 || dst >= capacity) break;
-                _waterfallRowMean[dst] = meanBand[i];
-                _waterfallRowMax[dst] = maxBand != null && i < maxBand.Length ? maxBand[i] : 0;
-            }
-
-            _waterfallRowWrite = ring
-                ? (_waterfallRowWrite + bandLen) % capacity
-                : Math.Min(capacity, _waterfallRowWrite + bandLen);
-
-            if (UpdateLiveRowDataAndViewRange(_waterfallRowMean, _waterfallRowMax)) return;
+            if (UpdateLiveRowDataAndViewRange(
+                _waterfallRowCurves.Mean, _waterfallRowCurves.Max)) return;
         }
 
         /// <summary>用 A輪速度 和選中相機的取樣頻率（Line Rate）更新列圖表座標。</summary>

@@ -44,17 +44,23 @@ class CaptureFlowValidator:
             line for line in session.lines
             if line.message.startswith("capture finalize ")
         ]
+        report_caches = [
+            line for line in session.lines
+            if line.message.startswith("capture report cache ")
+        ]
         layout_lines = [
             line for line in session.lines
             if line.message.startswith("capture layout ")
         ]
+        aborted_ids = self._check_abort_cleanup(session, report)
         if not plans and not csv_lines:
             report.add(self.domain, "C0", CheckStatus.NOT_COVERED, "本 session 無存檔/檢測輸出")
         else:
             self._check_capture_plan(plans, report)
             self._check_config_snapshots(configs, report)
             self._check_first_records(plans, records, report)
-            self._check_capture_finalize(plans, finalizes, report)
+            self._check_capture_finalize(plans, finalizes, aborted_ids, report)
+            self._check_report_cache(plans, report_caches, aborted_ids, report)
         self._check_final_layout(plans, finalizes, layout_lines, report)
         self._check_output_health(session, report)
         return report
@@ -63,7 +69,6 @@ class CaptureFlowValidator:
         required = (
             " archive=",
             ".acap",
-            " assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r",
             " preview=1920x1080x3",
         )
         legacy = (
@@ -82,6 +87,11 @@ class CaptureFlowValidator:
             if current_id:
                 ids.add(current_id)
             missing = [token for token in required if token not in message]
+            if " hessianScale=" in message:
+                if " assets=raw|proc_c|proc_r|hessian_c|hessian_r|mean_c|max_c|mean_r|max_r" not in message:
+                    missing.append("hessian-standard-assets")
+            elif " assets=raw|proc_c|proc_r|mean_c|max_c|mean_r|max_r" not in message:
+                missing.append("capture-assets")
             old = [token for token in legacy if token in message]
             if not current_id or " root=" not in message or " imageDir=" not in message or " csv=" not in message:
                 failures.append(f"{line.timestamp} 欄位不完整")
@@ -101,7 +111,50 @@ class CaptureFlowValidator:
             + (f"；首例 {failures[0]}" if failures else ""),
         )
 
-    def _check_capture_finalize(self, plans, finalizes, report: CheckReport) -> None:
+    def _check_abort_cleanup(self, session: FlowSession, report: CheckReport):
+        lines = [
+            line for line in session.lines
+            if line.message.startswith("capture output aborted ")
+            or line.message.startswith("capture abort cleanup failed ")
+        ]
+        if not lines:
+            report.add(
+                self.domain,
+                "C3.abort-cleanup",
+                CheckStatus.NOT_COVERED,
+                "session has no rejected capture start",
+            )
+            return set()
+
+        pattern = re.compile(
+            r"^capture output aborted grab=(?P<grab>\S+) reason=(?P<reason>\S+) "
+            r"drained=True archiveDeleted=(?P<archive>True|False) "
+            r"csvRowsDeleted=(?P<rows>\d+)$"
+        )
+        aborted_ids = set()
+        failures = []
+        for line in lines:
+            if line.message.startswith("capture abort cleanup failed "):
+                failures.append(f"{line.timestamp} {line.message}")
+                continue
+            match = pattern.match(line.message)
+            if match is None:
+                failures.append(f"{line.timestamp} malformed abort cleanup")
+                continue
+            aborted_ids.add(match.group("grab"))
+
+        report.add(
+            self.domain,
+            "C3.abort-cleanup",
+            CheckStatus.PASS if not failures else CheckStatus.FAIL,
+            f"aborted={len(aborted_ids)} invalid={len(failures)}"
+            + (f"; first={failures[0]}" if failures else ""),
+        )
+        return aborted_ids
+
+    def _check_capture_finalize(
+        self, plans, finalizes, aborted_ids, report: CheckReport
+    ) -> None:
         planned_ids = {
             current_id
             for line in plans
@@ -142,7 +195,7 @@ class CaptureFlowValidator:
                 "本 session 沒有完成 Stop 後封裝收尾",
             )
             return
-        missing = sorted(planned_ids - completed_ids)
+        missing = sorted(planned_ids - completed_ids - aborted_ids)
         if missing:
             failures.append("缺完成：" + ",".join(missing[:3]))
         report.add(
@@ -152,6 +205,65 @@ class CaptureFlowValidator:
             f"planned={len(planned_ids)} finalized={len(completed_ids)} "
             f"invalid={len(failures)}"
             + (f"；首例 {failures[0]}" if failures else ""),
+        )
+
+    def _check_report_cache(
+        self, plans, cache_lines, aborted_ids, report: CheckReport
+    ) -> None:
+        if not cache_lines:
+            report.add(
+                self.domain,
+                "C3.report-cache",
+                CheckStatus.NOT_COVERED,
+                "session has no new capture report-cache evidence",
+            )
+            return
+
+        planned_ids = {
+            current_id
+            for line in plans
+            for current_id in [grab_id(line.message)]
+            if current_id
+        }
+        pattern = re.compile(
+            r"^capture report cache grab=(?P<grab>\S+) "
+            r"summary=(?P<summary>queued|failed|skip-incomplete) "
+            r"peakIndex=(?P<index>ok|failed|skip-incomplete) "
+            r"captures=(?P<captures>\d+) merged=(?P<merged>\d+) "
+            r"align=(?P<align>tick|filename|none) ms=(?P<ms>\d+)$"
+        )
+        seen = set()
+        failures = []
+        for line in cache_lines:
+            match = pattern.match(line.message)
+            if match is None:
+                failures.append(f"{line.timestamp} malformed report-cache line")
+                continue
+            current_id = match.group("grab")
+            seen.add(current_id)
+            captures = int(match.group("captures"))
+            merged = int(match.group("merged"))
+            if current_id not in planned_ids:
+                failures.append(f"{line.timestamp} grab={current_id} missing capture plan")
+            if match.group("summary") != "queued" or match.group("index") != "ok":
+                failures.append(
+                    f"{line.timestamp} grab={current_id} summary={match.group('summary')} "
+                    f"peakIndex={match.group('index')}"
+                )
+            if captures <= 0 or merged != captures:
+                failures.append(
+                    f"{line.timestamp} grab={current_id} captures={captures} merged={merged}"
+                )
+
+        missing = sorted(planned_ids - seen - aborted_ids)
+        if missing:
+            failures.append("missing=" + ",".join(missing[:3]))
+        report.add(
+            self.domain,
+            "C3.report-cache",
+            CheckStatus.PASS if not failures else CheckStatus.FAIL,
+            f"planned={len(planned_ids)} cached={len(seen)} invalid={len(failures)}"
+            + (f"; first={failures[0]}" if failures else ""),
         )
 
     def _check_config_snapshots(self, configs, report: CheckReport) -> None:

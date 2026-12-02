@@ -361,10 +361,12 @@ namespace AniloxRoll.Monitor.Tests
                 return Task.CompletedTask;
             }
 
-            public void Dispose()
+            public void Disconnect()
             {
                 IsConnected = false;
             }
+
+            public void Dispose() => Disconnect();
         }
     }
 }

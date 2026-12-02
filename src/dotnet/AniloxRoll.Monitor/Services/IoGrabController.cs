@@ -227,7 +227,7 @@ namespace AniloxRoll.Monitor.Core.Services
             _doMura = false;
             _doPcBusy = false;
             SetState(IoState.Closed);
-            _plc.Dispose();
+            _plc.Disconnect();
             OnConnectionChanged?.Invoke(false);
         }
 
@@ -343,7 +343,7 @@ namespace AniloxRoll.Monitor.Core.Services
                 _doMura = false;
                 _doPcBusy = false;
                 Volatile.Write(ref _connectionAccepted, 0);
-                _plc.Dispose();
+                _plc.Disconnect();
                 SetState(failureState);
                 return false;
             }
@@ -473,7 +473,7 @@ namespace AniloxRoll.Monitor.Core.Services
                 OnConnectionChanged?.Invoke(false);
                 OnStopRequested?.Invoke(IoStopRequestReason.CommunicationLost);
                 FireIoSnapshot(false, false);
-                _plc.Dispose();
+                _plc.Disconnect();
                 // BackgroundLoop 偵測 !IsConnected 後會自動走 ReconnectTick 路徑，不需手動排程。
             }
             finally

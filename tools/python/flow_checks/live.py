@@ -17,9 +17,11 @@ class LiveFlowValidator:
         self._check_capture_head_guard(session, report)
         self._check_time_stop_origin(session, report)
         self._check_waterfall_bootstrap(session, report)
+        self._check_waterfall_first_band(session, report)
         self._check_capture_chart_reset(session, report)
         self._check_capture_view_refire(session, report)
         self._check_row_presentation(session, report)
+        self._check_column_range_stability(session, report)
         self._check_wheel_zoom_floor(session, report)
         self._check_background_subtraction(session, report)
         self._check_background_capture_output(session, report)
@@ -33,6 +35,153 @@ class LiveFlowValidator:
 
         self._check_drag_first_publish(session, report)
         return report
+
+    def _check_column_range_stability(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        main_pattern = re.compile(
+            r"^LC mainRange viewX=(?P<left>-?\d+(?:\.\d+)?)~"
+            r"(?P<right>-?\d+(?:\.\d+)?)"
+        )
+        column_pattern = re.compile(
+            r"^LC colRange source=(?P<source>view|data) "
+            r"target=(?P<left>-?\d+(?:\.\d+)?)~(?P<right>-?\d+(?:\.\d+)?) "
+            r"axis=(?P<axis_left>-?\d+(?:\.\d+)?)~(?P<axis_right>-?\d+(?:\.\d+)?)/"
+            r"view=(?P<view_left>-?\d+(?:\.\d+)?)~(?P<view_right>-?\d+(?:\.\d+)?) "
+            r"plot=(?P<plot_left>-?\d+(?:\.\d+)?)~(?P<plot_right>-?\d+(?:\.\d+)?)$"
+        )
+        current_main = None
+        groups = {}
+        latest_view_by_target = {}
+        target_mismatches = []
+        view_data_mismatches = []
+        sample_count = 0
+        paired_data_count = 0
+        capture_active = False
+
+        for line in session.lines:
+            if line.message.startswith("capture gate open "):
+                capture_active = True
+                current_main = None
+                latest_view_by_target.clear()
+                continue
+            if line.message == "StopGrab":
+                capture_active = False
+                current_main = None
+                latest_view_by_target.clear()
+                continue
+            if line.message == "capture charts reset reason=start-grab":
+                # MSChart freezes its plot geometry on the first paint of each
+                # capture generation.  A view sample from the previous
+                # generation is therefore not a valid pairing baseline even
+                # when the logical target range is unchanged.
+                latest_view_by_target.clear()
+                continue
+            if not capture_active:
+                continue
+            main_match = main_pattern.match(line.message)
+            if main_match:
+                current_main = (
+                    float(main_match.group("left")),
+                    float(main_match.group("right")),
+                )
+                continue
+            match = column_pattern.match(line.message)
+            if not match:
+                continue
+            target = (float(match.group("left")), float(match.group("right")))
+            values = (
+                float(match.group("view_left")),
+                float(match.group("view_right")),
+                float(match.group("plot_left")),
+                float(match.group("plot_right")),
+            )
+            if current_main is not None and (
+                abs(target[0] - current_main[0]) > 0.05
+                or abs(target[1] - current_main[1]) > 0.05
+            ):
+                target_mismatches.append(
+                    f"{line.timestamp} target={target[0]:.2f}~{target[1]:.2f} "
+                    f"main={current_main[0]:.2f}~{current_main[1]:.2f}"
+                )
+            if match.group("source") == "view":
+                latest_view_by_target[target] = values
+                continue
+
+            sample_count += 1
+            groups.setdefault(target, []).append(values)
+            expected = latest_view_by_target.get(target)
+            if expected is not None:
+                paired_data_count += 1
+                differences = [abs(values[index] - expected[index]) for index in range(4)]
+                if (
+                    max(differences[0:2]) > 0.50
+                    or max(differences[2:4]) > 0.05
+                ):
+                    view_data_mismatches.append(
+                        f"{line.timestamp} target={target[0]:.2f}~{target[1]:.2f} "
+                        f"dataView={values[0]:.2f}~{values[1]:.2f} "
+                        f"expected={expected[0]:.2f}~{expected[1]:.2f}"
+                    )
+
+        if sample_count == 0:
+            report.add(
+                self.domain,
+                "F2.column-range-stability",
+                CheckStatus.NOT_COVERED,
+                "no LC colRange evidence",
+            )
+            return
+
+        failures = list(target_mismatches) + list(view_data_mismatches)
+        tested_groups = 0
+        worst_view_drift = 0.0
+        worst_plot_drift = 0.0
+        for target, values in groups.items():
+            if len(values) < 3:
+                continue
+            tested_groups += 1
+            # The first paint may freeze MSChart's InnerPlotPosition once. The
+            # contract concerns repeated redraws after that one-time bootstrap.
+            steady = values[1:]
+            view_drift = max(
+                max(item[index] for item in steady)
+                - min(item[index] for item in steady)
+                for index in (0, 1)
+            )
+            plot_drift = max(
+                max(item[index] for item in steady)
+                - min(item[index] for item in steady)
+                for index in (2, 3)
+            )
+            worst_view_drift = max(worst_view_drift, view_drift)
+            worst_plot_drift = max(worst_plot_drift, plot_drift)
+            if view_drift > 0.50 or plot_drift > 0.05:
+                failures.append(
+                    f"target={target[0]:.2f}~{target[1]:.2f} "
+                    f"viewDrift={view_drift:.2f}mm plotDrift={plot_drift:.2f}%"
+                )
+
+        if tested_groups == 0 and not failures:
+            report.add(
+                self.domain,
+                "F2.column-range-stability",
+                CheckStatus.NOT_COVERED,
+                f"samples={sample_count}; no target has three redraw samples",
+            )
+            return
+
+        status = CheckStatus.FAIL if failures else CheckStatus.PASS
+        detail = (
+            f"samples={sample_count} stableTargets={tested_groups} "
+            f"pairedData={paired_data_count} "
+            f"viewDriftMax={worst_view_drift:.2f}mm "
+            f"plotDriftMax={worst_plot_drift:.2f}% "
+            f"failures={len(failures)}"
+        )
+        if failures:
+            detail += "; first=" + failures[0]
+        report.add(self.domain, "F2.column-range-stability", status, detail)
 
     def _check_background_subtraction(
         self, session: FlowSession, report: CheckReport
@@ -168,6 +317,10 @@ class LiveFlowValidator:
         guard_product_output = False
         sample_seconds = None
         sample_completed = False
+        head_wait = False
+        head_ready = False
+        gate_open = False
+        first_set_ready = False
         begins = 0
         ends = 0
         failures = []
@@ -182,20 +335,41 @@ class LiveFlowValidator:
                 guard_product_output = True
                 sample_seconds = None
                 sample_completed = False
+                head_wait = False
+                head_ready = False
+                gate_open = False
+                first_set_ready = False
                 continue
 
             if message.startswith("background capture end output=disabled result="):
                 ends += 1
                 if not active:
                     failures.append(f"{line.timestamp} background capture end without begin")
-                if message.endswith("result=ok") and (
-                    sample_seconds is None or not sample_completed
-                ):
-                    failures.append(
-                        f"{line.timestamp} successful background capture lacks "
-                        "complete timed sample evidence"
-                    )
+                if message.endswith("result=ok"):
+                    if not (head_wait and head_ready and gate_open and first_set_ready):
+                        failures.append(
+                            f"{line.timestamp} successful background capture lacks "
+                            "head-probe/gate/first-set admission evidence"
+                        )
+                    if sample_seconds is None or not sample_completed:
+                        failures.append(
+                            f"{line.timestamp} successful background capture lacks "
+                            "complete timed sample evidence"
+                        )
                 active = False
+                continue
+
+            if active and message.startswith("background capture waiting head-probe "):
+                head_wait = True
+                continue
+            if active and message.startswith("capture head guard "):
+                head_ready = "aligned=True" in message
+                continue
+            if active and message.startswith("capture gate open "):
+                gate_open = True
+                continue
+            if active and message.startswith("capture first-set ready "):
+                first_set_ready = "aligned=True" in message
                 continue
 
             sample_start = re.match(
@@ -449,7 +623,15 @@ class LiveFlowValidator:
         failures = []
 
         for line in session.lines:
-            gate_match = re.match(r"capture gate open cams=(\d+)\b", line.message)
+            probe_match = re.match(
+                r"capture head probe open cams=(\d+)\b", line.message
+            )
+            legacy_gate_match = re.match(
+                r"capture gate open cams=(\d+)\b", line.message
+            )
+            gate_match = probe_match or (
+                legacy_gate_match if expected is None else None
+            )
             if gate_match:
                 if rejection_pending_stop:
                     failures.append(
@@ -697,6 +879,49 @@ class LiveFlowValidator:
             + (f"；首例 {failures[0]}" if failures else ""),
         )
 
+    def _check_waterfall_first_band(
+        self, session: FlowSession, report: CheckReport
+    ) -> None:
+        pattern = re.compile(
+            r"^WF band first generation=(\d+) seq=(-?\d+) "
+            r"cams=([\d,]+) expected=([\d,]+) "
+            r"ticks=(-?\d+)~(-?\d+) startRow=(\d+) height=(\d+) reason=(\w+)$"
+        )
+        samples = []
+        failures = []
+        for line in session.lines:
+            if not line.message.startswith("WF band first "):
+                continue
+            match = pattern.match(line.message)
+            if match is None:
+                continue  # 舊版 log 沒有相機集合，不能據此判定。
+            actual = {int(value) for value in match.group(3).split(",")}
+            expected = {int(value) for value in match.group(4).split(",")}
+            reason = match.group(9)
+            samples.append((actual, expected, reason))
+            if not expected or actual != expected or reason != "complete":
+                failures.append(
+                    f"{line.timestamp} first band cameras={sorted(actual)} "
+                    f"expected={sorted(expected)} reason={reason}"
+                )
+
+        if not samples:
+            report.add(
+                self.domain,
+                "F2.waterfall-first-band",
+                CheckStatus.NOT_COVERED,
+                "本 session 無新版瀑布第一列相機集合儀器",
+            )
+            return
+
+        report.add(
+            self.domain,
+            "F2.waterfall-first-band",
+            CheckStatus.PASS if not failures else CheckStatus.FAIL,
+            f"samples={len(samples)} failures={len(failures)}"
+            + (f"；首例 {failures[0]}" if failures else ""),
+        )
+
     def _check_capture_view_refire(
         self, session: FlowSession, report: CheckReport
     ) -> None:
@@ -748,11 +973,16 @@ class LiveFlowValidator:
         self, session: FlowSession, report: CheckReport
     ) -> None:
         latest_presentation = None
+        latest_direction_change = None
         presentations = 0
         rows = 0
+        mapping_only_rows = 0
         failures = []
 
         for line in session.lines:
+            if line.message.startswith("ui:設定[hee_VerticalDirection]="):
+                latest_direction_change = line
+                continue
             if re.match(
                 r"^rowCurve present after=mainImage cams=\d+ mode=(IC|WF)$",
                 line.message,
@@ -764,6 +994,17 @@ class LiveFlowValidator:
                 continue
 
             rows += 1
+            if (
+                latest_direction_change is not None
+                and line.elapsed - latest_direction_change.elapsed <= 2.0
+                and (
+                    latest_presentation is None
+                    or latest_direction_change.elapsed
+                    > latest_presentation.elapsed
+                )
+            ):
+                mapping_only_rows += 1
+                continue
             if latest_presentation is None:
                 failures.append(f"{line.timestamp} rowChart 無 mainImage 呈現證據")
                 continue
@@ -790,7 +1031,8 @@ class LiveFlowValidator:
             self.domain,
             "F2.row-presentation",
             CheckStatus.PASS if not failures else CheckStatus.FAIL,
-            f"presentations={presentations} rowUpdates={rows} failures={len(failures)}"
+            f"presentations={presentations} rowUpdates={rows} "
+            f"mappingOnly={mapping_only_rows} failures={len(failures)}"
             + (f"；首例 {failures[0]}" if failures else ""),
         )
 

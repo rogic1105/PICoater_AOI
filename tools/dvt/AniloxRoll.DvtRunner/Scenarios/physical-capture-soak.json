@@ -1,7 +1,9 @@
 {
   "Id": "physical-capture-soak",
   "Name": "反覆 Grab 耐久測試",
-  "Description": "本機 IO 模擬器持續送出 High 10 秒／Low 4 秒；每輪都必須完成取相、Curve、尾幀排水、封裝與遠端待傳，並持續量測 UI 與資源。",
+  "Description": "本機 IO 模擬器持續送出 High 10 秒／Low 4 秒；每輪都必須完成取相、完整瀑布第一列、Curve、尾幀排水、封裝與遠端待傳，並持續量測 UI 與資源。",
+  "Category": "monitor",
+  "ControlRefs": [ "tabPageLiveView", "btnLiveGrab", "camLiveMain", "chartLiveColumn", "chartLiveRow" ],
   "Steps": [
     {
       "Id": "launch",
@@ -43,6 +45,15 @@
       "Action": "set-property",
       "Target": "COM Port",
       "Value": "COM17",
+      "TimeoutSeconds": 15
+    },
+    {
+      "Id": "waterfall-mode",
+      "Contract": "F2.IO",
+      "Title": "固定以瀑布驗證每輪第一列",
+      "Action": "set-property",
+      "Target": "主畫面顯示",
+      "Value": "瀑布",
       "TimeoutSeconds": 15
     },
     {
@@ -123,12 +134,12 @@
       "TimeoutSeconds": 15
     },
     {
-      "Id": "enable-io",
+      "Id": "disable-io-before-simulator",
       "Contract": "H1",
-      "Title": "啟用 IO 控制",
+      "Title": "先停用 IO 控制以建立重跑邊界",
       "Action": "set-property",
       "Target": "啟用 IO",
-      "Value": "是",
+      "Value": "否",
       "TimeoutSeconds": 15
     },
     {
@@ -139,6 +150,15 @@
       "Target": "bin\\x64\\Release\\tools\\io\\IoBridge.IoSimulator.exe",
       "Value": "--auto --port 502 --cycles {cycles:14000} --initial-delay-ms 20000 --high-ms 10000 --low-ms 4000 --exit-delay-ms 5000 --result-file D:\\Anilox\\Logs\\io-simulator-capture-soak.txt",
       "TimeoutSeconds": 10
+    },
+    {
+      "Id": "enable-io-after-simulator",
+      "Contract": "H1",
+      "Title": "啟用 IO 控制並建立新的 controller generation",
+      "Action": "set-property",
+      "Target": "啟用 IO",
+      "Value": "是",
+      "TimeoutSeconds": 15
     },
     {
       "Id": "local-controller",
@@ -204,6 +224,15 @@
       "Title": "每輪首組影像都完整對齊",
       "Action": "verify-log-min-count",
       "Pattern": "capture first-set ready .*aligned=True",
+      "Value": "{cycles:14000}",
+      "TimeoutSeconds": 15
+    },
+    {
+      "Id": "waterfall-bands-complete",
+      "Contract": "F2.IO",
+      "Title": "每輪瀑布第一列都包含全部預期相機",
+      "Action": "verify-log-min-count",
+      "Pattern": "WF band first .*cams=.* expected=.* reason=complete",
       "Value": "{cycles:14000}",
       "TimeoutSeconds": 15
     },

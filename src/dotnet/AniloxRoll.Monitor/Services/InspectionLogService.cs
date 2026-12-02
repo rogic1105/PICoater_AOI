@@ -374,6 +374,50 @@ namespace AniloxRoll.Monitor.Core.Services
             }
         }
 
+        /// <summary>
+        /// Removes every grab-scoped row after a rejected capture start. The caller must first
+        /// drain capture saves so no late result can append the same GrabId again.
+        /// </summary>
+        public int RemoveGrabRecords(string grabId, DateTime captureDate)
+        {
+            if (string.IsNullOrWhiteSpace(grabId)) return 0;
+
+            string root = _getCaptureRoot();
+            if (string.IsNullOrWhiteSpace(root)) return 0;
+            string csvPath = CaptureStoragePaths.DailyCsv(root, captureDate);
+            if (!File.Exists(csvPath)) return 0;
+
+            lock (_csvLock)
+            {
+                string[] lines = File.ReadAllLines(csvPath, Encoding.UTF8);
+                string dataPrefix = grabId + ",";
+                string curveToken = "," + grabId + ",";
+                string layoutPrefix = CaptureLayoutSnapshot.CsvPrefix + grabId + ",";
+                string[] retained = Array.FindAll(lines, line =>
+                    !line.StartsWith(dataPrefix, StringComparison.Ordinal) &&
+                    !(line.StartsWith("#CURVE-C,", StringComparison.Ordinal) &&
+                      line.Contains(curveToken)) &&
+                    !line.StartsWith(layoutPrefix, StringComparison.Ordinal));
+                int removed = lines.Length - retained.Length;
+                if (removed == 0) return 0;
+
+                string tempPath = csvPath + ".abort-" + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllLines(tempPath, retained, new UTF8Encoding(false));
+                    File.Replace(tempPath, csvPath, null, true);
+                }
+                finally
+                {
+                    if (File.Exists(tempPath)) File.Delete(tempPath);
+                }
+
+                if (string.Equals(_lastFlowRecordGrabId, grabId, StringComparison.Ordinal))
+                    _lastFlowRecordGrabId = null;
+                return removed;
+            }
+        }
+
         private static void FlowConfigWrite(string csvPath, CsvConfigSnapshot config)
         {
             double lineRate = config.CamLineRateHz != null && config.CamLineRateHz.Length > 0

@@ -4,16 +4,18 @@ $ErrorActionPreference = "Stop"
 function New-Sample {
     param(
         [double]$ElapsedSeconds,
-        [double]$PrivateMB
+        [double]$PrivateMB,
+        [int]$Handles = 100,
+        [int]$Threads = 10
     )
 
     return [pscustomobject]@{
         ElapsedSeconds = $ElapsedSeconds
         PrivateMB = $PrivateMB
-        Handles = 100
+        Handles = $Handles
         GdiObjects = 10
         UserObjects = 10
-        Threads = 10
+        Threads = $Threads
         Responding = $true
     }
 }
@@ -83,6 +85,56 @@ Assert-Condition $stableSawtoothTrend.CyclicExpansion `
 Assert-Condition (-not $stableSawtoothTrend.PrivateLeak) `
     "A stable repeated-capture sawtooth must not depend on its final peak."
 
+# A short physical qualification samples every 30 seconds while capture cycles
+# every 14 seconds. The two rates alias, so each half can observe a different
+# phase and produce an enormous extrapolated trough rate even when the first
+# and last retained values are flat. A sub-ten-minute sample is useful for
+# emergency growth and UI-object guards, but is not enough to diagnose a slow
+# retained-memory leak.
+$shortAliasedSawtooth = @(
+    2679.4, 9694.3, 10554.2, 8287.8, 13390.8, 8758.6,
+    10367.8, 13592.0, 8254.4, 11755.8, 12170.9, 9295.1,
+    12403.4, 11160.2, 11433.5, 10893.6, 11589.4
+)
+$shortAliasedSamples = @(
+    for ($index = 0; $index -lt $shortAliasedSawtooth.Count; $index++) {
+        New-Sample ($index * 30) $shortAliasedSawtooth[$index]
+    }
+)
+$shortAliasedTrend = Get-ResourceTrend $shortAliasedSamples
+Assert-Condition $shortAliasedTrend.CyclicExpansion `
+    "The short qualification fixture must exercise the cyclic path."
+Assert-Condition (-not $shortAliasedTrend.PrivateLeak) `
+    "A short phase-aliased sawtooth must not be extrapolated into a leak."
+
+$halfHourAliasedSamples = @(
+    for ($index = 0; $index -lt 61; $index++) {
+        $phase = $index % 7
+        $privateMB = 8000 + @(0, 3500, 7000, 2200, 5000, 1400, 6000)[$phase]
+        if ($index -ge 31) {
+            $privateMB += 600
+        }
+        New-Sample ($index * 30) $privateMB
+    }
+)
+$halfHourAliasedTrend = Get-ResourceTrend $halfHourAliasedSamples
+Assert-Condition $halfHourAliasedTrend.CyclicExpansion `
+    "The half-hour fixture must exercise the cyclic path."
+Assert-Condition (-not $halfHourAliasedTrend.PrivateLeak) `
+    "A half-hour cyclic phase offset is not long enough for a leak verdict."
+
+$shutdownRace = @(
+    New-Sample 0 1000 1000 100
+    New-Sample 30 1100 1010 101
+    New-Sample 60 1050 1020 100
+    New-Sample 90 700 600 40
+)
+$shutdownRaceTrend = Get-ResourceTrend $shutdownRace -WarmupSeconds 0
+Assert-Condition ($shutdownRaceTrend.ExcludedShutdownSamples -eq 1) `
+    "A half-disposed shutdown sample must be excluded explicitly."
+Assert-Condition ($shutdownRaceTrend.Last.Handles -eq 1020) `
+    "The last operational sample must remain the resource-trend endpoint."
+
 $leakingSawtooth = @(
     for ($index = 0; $index -lt 80; $index++) {
         $phase = $index % 4
@@ -91,7 +143,8 @@ $leakingSawtooth = @(
         New-Sample ($index * 30) $privateMB
     }
 )
-$leakingSawtoothTrend = Get-ResourceTrend $leakingSawtooth
+$leakingSawtoothTrend = Get-ResourceTrend $leakingSawtooth `
+    -MinimumCyclicWindowSeconds 600
 Assert-Condition $leakingSawtoothTrend.CyclicExpansion `
     "The leaking sawtooth fixture must exercise the cyclic path."
 Assert-Condition $leakingSawtoothTrend.PrivateLeak `

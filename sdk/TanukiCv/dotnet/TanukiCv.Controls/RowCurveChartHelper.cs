@@ -42,6 +42,17 @@ namespace TanukiCv.Controls
         public void SetRowPitch(double mmPerRow) { if (mmPerRow > 0) _rowPitchMm = mmPerRow; }
 
         /// <summary>
+        /// Sets the physical data extent before replacement curve values arrive. This lets an
+        /// image-derived viewport and its row chart share one fitted range without drawing
+        /// placeholder curve points.
+        /// </summary>
+        public void SetExpectedDataLength(int rowCount)
+        {
+            if (rowCount > 0)
+                _totalMm = rowCount * _rowPitchMm;
+        }
+
+        /// <summary>
         /// 更新 row-wise 曲線資料。meanData[i] / maxData[i] 為 row i 的值（0–255 raw）。
         /// </summary>
         public void UpdateData(float[] meanData, float[] maxData)
@@ -87,6 +98,36 @@ namespace TanukiCv.Controls
             area.AxisY.Maximum = _totalMm;
 
             _chart.Series.ResumeUpdates();
+        }
+
+        /// <summary>
+        /// Replaces row-curve values while retaining the current physical Y viewport. This is
+        /// used for normalization or threshold changes where image geometry did not change.
+        /// </summary>
+        public void UpdateDataPreservingView(float[] meanData, float[] maxData)
+        {
+            if (_chart.ChartAreas.Count == 0) return;
+            var axis = _chart.ChartAreas[0].AxisY;
+            double minimum = axis.Minimum;
+            double maximum = axis.Maximum;
+            double viewMinimum = axis.ScaleView.ViewMinimum;
+            double viewMaximum = axis.ScaleView.ViewMaximum;
+
+            UpdateData(meanData, maxData);
+
+            axis.Minimum = minimum;
+            axis.Maximum = maximum;
+            if (!double.IsNaN(viewMinimum) && !double.IsNaN(viewMaximum) &&
+                viewMinimum < viewMaximum)
+            {
+                try { axis.ScaleView.Zoom(viewMinimum, viewMaximum); }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning(
+                        $"[RowCurveChartHelper.UpdateDataPreservingView] {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+            _chart.Invalidate();
         }
 
         /// <summary>
@@ -362,11 +403,16 @@ namespace TanukiCv.Controls
             area.AxisX.StripLines.Clear();
             if (_showThresholds)
             {
-                area.AxisX.StripLines.Add(MakeStripLine(_errorValueMax,  ChartDashStyle.Solid));
-                area.AxisX.StripLines.Add(MakeStripLine(_errorValueMean, ChartDashStyle.Dash));
+                if (_showMaxMetric)
+                    area.AxisX.StripLines.Add(MakeStripLine(_errorValueMax, ChartDashStyle.Solid));
+                if (_showMeanMetric)
+                    area.AxisX.StripLines.Add(MakeStripLine(_errorValueMean, ChartDashStyle.Dash));
             }
 
-            double xMax = Math.Max(1.0, Math.Max(_errorValueMean, _errorValueMax) * 1.1);
+            double activeThreshold = _showMeanMetric && _showMaxMetric
+                ? Math.Max(_errorValueMean, _errorValueMax)
+                : _showMeanMetric ? _errorValueMean : _errorValueMax;
+            double xMax = Math.Max(1.0, activeThreshold * 1.1);
             area.AxisX.Maximum = xMax;
         }
     }

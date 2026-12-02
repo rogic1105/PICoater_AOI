@@ -89,6 +89,36 @@ namespace AniloxRoll.Monitor.Tests
         }
 
         [Test]
+        public void RemoveGrabRecords_RemovesRejectedGrabAndPreservesSameDayData()
+        {
+            var svc = new InspectionLogService(() => _tempRoot);
+            var ts = new DateTime(2026, 8, 21, 3, 18, 1);
+            var config = new CsvConfigSnapshot(
+                new double[7], new double[7], null, null, null,
+                1.0f, 1.0f, 0.5f, 0.8f, 0.5f, 0.8f, 0.0, 0.0, ts);
+            const string rejected = "260821-031801";
+            const string accepted = "260821-031802";
+            svc.AppendRecord(
+                rejected, "20260821_031802.000-1",
+                0.1f, 0.2f, 0.5f, 0.8f,
+                3000, 3000.0, 50.0, config, ts);
+            svc.AppendRecord(
+                accepted, "20260821_031803.000-1",
+                0.1f, 0.2f, 0.5f, 0.8f,
+                3000, 3000.0, 50.0, config, ts);
+
+            int removed = svc.RemoveGrabRecords(rejected, ts);
+
+            string csvPath = CaptureStoragePaths.DailyCsv(_tempRoot, ts);
+            string text = File.ReadAllText(csvPath);
+            Assert.That(removed, Is.EqualTo(1));
+            Assert.That(text, Does.Not.Contain(rejected));
+            Assert.That(text, Does.Contain(accepted));
+            Assert.That(text, Does.Contain("#CFG,"));
+            Assert.That(text, Does.Contain("Id,FileName,"));
+        }
+
+        [Test]
         public void AppendRecord_CsvPathCannotBeCreated_RaisesWriteFailed()
         {
             string blockedRoot = Path.Combine(_tempRoot, "blocked");
@@ -363,10 +393,10 @@ namespace AniloxRoll.Monitor.Tests
                 currentHmV: 2.0f);
 
             Assert.That(profiles.HmRows, Is.EqualTo(2));
-            Assert.That(profiles.Mean[1][0], Is.EqualTo(50f).Within(0.001f),
-                "Mean 候選是第一筆，HM 1→2 後應縮為一半");
-            Assert.That(profiles.Max[1][0], Is.EqualTo(100f).Within(0.001f),
-                "MaxCMean 也必先換算；第二筆換算後排名較高");
+            Assert.That(profiles.Mean[1][0], Is.EqualTo(200f).Within(0.001f),
+                "Mean 候選是第一筆，HM 1→2 後應線性放大兩倍");
+            Assert.That(profiles.Max[1][0], Is.EqualTo(200f).Within(0.001f),
+                "MaxCMean 也必先以相同正比公式換算後排名");
         }
 
         [Test]

@@ -107,6 +107,9 @@
     <Compile Include="Settings\Models\Defaults\AcquisitionDefaults.cs" />
     <Compile Include="Settings\Models\Defaults\AppModeDefaults.cs" />
     <Compile Include="Settings\Models\Defaults\SystemDefaults.cs" />
+    <Compile Include="Settings\Models\Defaults\UiInteractionDefaults.cs" />
+    <Compile Include="Settings\Models\PropertyGridWheelSettings.cs" />
+    <Compile Include="Settings\Stores\PropertyGridWheelSettingsStore.cs" />
     <Compile Include="Settings\Utilities\DcfPathHelper.cs" />
     <Compile Include="Settings\Models\PropertyGrid\LeftAlignNumericConverter.cs" />
     <Compile Include="Settings\Models\PropertyGrid\ExpandableLeftAlignConverter.cs" />
@@ -122,6 +125,10 @@
     <Compile Include="Interop\NativeMethods.cs" />
     <Compile Include="Services\AoiService.cs" />
     <Compile Include="Services\CaptureArchiveStore.cs" />
+    <Compile Include="Services\CaptureArchiveLegacyConverter.cs" />
+    <Compile Include="Services\CaptureArchiveMigration.cs" />
+    <Compile Include="Services\CaptureArchiveThumbnailMaintenance.cs" />
+    <Compile Include="Services\HessianStandardMapCodec.cs" />
     <Compile Include="Services\CapturePreviewAtlasCodec.cs" />
     <Compile Include="Services\CaptureFileNaming.cs" />
     <Compile Include="Services\BackgroundProfileRepository.cs" />
@@ -138,6 +145,9 @@
     <Compile Include="Services\IoGrabController.cs" />
     <Compile Include="Services\IoState.cs" />
     <Compile Include="Services\ColumnCurvePeakIndex.cs" />
+    <Compile Include="Services\CurvePeakVerdictProjector.cs" />
+    <Compile Include="Services\ReportCurveVerdictIndex.cs" />
+    <Compile Include="Services\CurvePeakProjectionIndexStore.cs" />
     <Compile Include="Services\InspectionStatisticsService.cs" />
     <Compile Include="Services\InspectionCsvReader.cs" />
     <Compile Include="Services\InspectionConfigRepository.cs" />
@@ -148,6 +158,7 @@
     <Compile Include="Services\OutputHealthService.cs" />
     <Compile Include="Services\LogRetentionService.cs" />
     <Compile Include="Services\HessianRescaleHelper.cs" />
+    <Compile Include="Services\LivePixelCurveProbe.cs" />
     <Compile Include="ImageProcessing\BatchInspectionService.cs" />
     <Compile Include="ImageProcessing\InspectionEngine.cs" />
     <Compile Include="ImageProcessing\NativeBufferPool.cs" />
@@ -218,6 +229,8 @@
     <Compile Include="UI\Coordinators\ReviewImageLoadGate.cs" />
     <Compile Include="UI\Coordinators\ReviewPeriodLoadCoordinator.cs" />
     <Compile Include="UI\Coordinators\DataRangePreviewCoordinator.cs" />
+    <Compile Include="UI\Coordinators\ReportCurveVerdictIndexCoordinator.cs" />
+    <Compile Include="UI\Coordinators\ReportSingleGrabSelectionCoordinator.cs" />
     <Compile Include="UI\Coordinators\ReviewFolderCoordinator.cs" />
     <Compile Include="UI\Coordinators\SettingImpactClassifier.cs" />
     <Compile Include="UI\Coordinators\MainWorkspaceLayoutController.cs" />
@@ -233,6 +246,7 @@
     <Compile Include="UI\Managers\LiveDisplayCoordinator.cs" />
     <Compile Include="UI\Managers\RowCurveDisplayAdapter.cs" />
     <Compile Include="UI\Managers\RowCurveSyncCoordinator.cs" />
+    <Compile Include="UI\Managers\WaterfallRowCurveAccumulator.cs" />
     <Compile Include="UI\Managers\LiveCameraManager.cs" />
     <Compile Include="UI\Managers\LiveCameraManager.CaptureBoundary.cs" />
     <Compile Include="UI\Managers\LiveCameraManager.Display.cs" />
@@ -242,7 +256,9 @@
     <Compile Include="UI\Widgets\CurveMergeHelper.cs" />
     <Compile Include="UI\Widgets\GrabImageStitcher.cs" />
     <Compile Include="UI\Widgets\CanvasParameterTextBuilder.cs" />
+    <Compile Include="UI\Widgets\PropertyGridNumericWheelInterceptor.cs" />
     <Compile Include="UI\Presenters\DataStatisticsPresenter.cs" />
+    <Compile Include="UI\Presenters\ReportCurveVerdictPresenter.cs" />
     <Compile Include="UI\Presenters\MuraProfileChartPresenter.cs" />
     <Compile Include="UI\Presenters\ReviewChartPresenter.cs" />
     <Compile Include="UI\Presenters\YieldPeriodChartPresenter.cs" />

@@ -20,7 +20,8 @@ namespace AniloxRoll.Monitor.UI.Managers
 
         // State + Event -> Next State + Action:
         // Closed + Arm -> AwaitingHeadProbe + discard one boundary frame per camera.
-        // AwaitingHeadProbe + aligned complete probe -> AwaitingFirstSet + allow product frames.
+        // AwaitingHeadProbe + aligned complete probe -> AwaitingOutputCommit + wake the form.
+        // AwaitingOutputCommit + capture owners ready -> AwaitingFirstSet + allow product frames.
         // AwaitingHeadProbe + invalid complete probe -> Rejected + close gate and fail waiter.
         // AwaitingFirstSet + aligned complete set -> Active + complete waiter.
         // AwaitingFirstSet + invalid complete set -> Rejected + close gate and fail waiter.
@@ -29,6 +30,7 @@ namespace AniloxRoll.Monitor.UI.Managers
         {
             Closed,
             AwaitingHeadProbe,
+            AwaitingOutputCommit,
             AwaitingFirstSet,
             Active,
             Rejected
@@ -46,6 +48,7 @@ namespace AniloxRoll.Monitor.UI.Managers
         private readonly Dictionary<int, long> _firstAcceptedTicks =
             new Dictionary<int, long>();
         private TaskCompletionSource<bool> _firstSetReadyCompletion;
+        private TaskCompletionSource<bool> _headProbeReadyCompletion;
         private readonly HashSet<int> _firstPendingCameraIds =
             new HashSet<int>();
         private readonly HashSet<int> _headBoundaryPendingCameraIds =
@@ -145,6 +148,52 @@ namespace AniloxRoll.Monitor.UI.Managers
                 return false;
             }
             return await completion.Task.ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Waits until the discarded boundary probe proves that the cameras are aligned. The
+        /// form creates the GrabId and persistence owners only after this succeeds.
+        /// </summary>
+        public async Task<bool> WaitForCaptureHeadProbeReadyAsync(int timeoutMs)
+        {
+            TaskCompletionSource<bool> completion;
+            lock (_captureBoundaryLock)
+                completion = _headProbeReadyCompletion;
+            if (completion == null) return false;
+
+            int boundedTimeout = Math.Max(1, timeoutMs);
+            Task winner = await Task.WhenAny(
+                completion.Task,
+                Task.Delay(boundedTimeout)).ConfigureAwait(false);
+            if (winner != completion.Task)
+            {
+                FlowTrace.Log(
+                    $"capture head timeout limitMs={boundedTimeout}");
+                return false;
+            }
+            return await completion.Task.ConfigureAwait(false);
+        }
+
+        public bool CommitCaptureOutput()
+        {
+            int cameraCount;
+            string startPath;
+            lock (_captureBoundaryLock)
+            {
+                if (!_captureGateOpen || !IsLiveGrabbing ||
+                    _captureBoundaryAdmissionState !=
+                        CaptureBoundaryAdmissionState.AwaitingOutputCommit)
+                    return false;
+
+                _captureBoundaryAdmissionState =
+                    CaptureBoundaryAdmissionState.AwaitingFirstSet;
+                cameraCount = _firstPendingCameraIds.Count;
+                startPath = _captureStartPath;
+            }
+            FlowTrace.Log(
+                $"capture gate open cams={cameraCount} warm={AreCamerasHwReady} " +
+                $"path={startPath}");
+            return true;
         }
 
         public async Task<bool> DrainIoTailAsync()
@@ -372,7 +421,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                 if (transitionApplied)
                 {
                     _captureBoundaryAdmissionState = aligned
-                        ? CaptureBoundaryAdmissionState.AwaitingFirstSet
+                        ? CaptureBoundaryAdmissionState.AwaitingOutputCommit
                         : CaptureBoundaryAdmissionState.Rejected;
                 }
             }
@@ -384,9 +433,13 @@ namespace AniloxRoll.Monitor.UI.Managers
                 $"cams={string.Join(",", targets.Select(cam => cam.CameraId))} " +
                 $"aligned={aligned}");
             if (aligned)
+            {
+                _headProbeReadyCompletion?.TrySetResult(true);
                 return;
+            }
 
             _captureGateOpen = false;
+            _headProbeReadyCompletion?.TrySetResult(false);
             completion?.TrySetResult(false);
             InvalidateCapturePhase("head-probe-" + reason);
         }
@@ -446,10 +499,14 @@ namespace AniloxRoll.Monitor.UI.Managers
                 return false;
 
             TaskCompletionSource<bool> previousFirstSet;
+            TaskCompletionSource<bool> previousHeadProbe;
             lock (_captureBoundaryLock)
             {
                 previousFirstSet = _firstSetReadyCompletion;
+                previousHeadProbe = _headProbeReadyCompletion;
                 _firstSetReadyCompletion = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                _headProbeReadyCompletion = new TaskCompletionSource<bool>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
                 _captureBoundaryAdmissionState =
                     CaptureBoundaryAdmissionState.AwaitingHeadProbe;
@@ -473,6 +530,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                 }
             }
             previousFirstSet?.TrySetResult(false);
+            previousHeadProbe?.TrySetResult(false);
             return true;
         }
 
@@ -480,11 +538,14 @@ namespace AniloxRoll.Monitor.UI.Managers
         {
             TaskCompletionSource<bool> completion;
             TaskCompletionSource<bool> firstSetCompletion;
+            TaskCompletionSource<bool> headProbeCompletion;
             lock (_captureBoundaryLock)
             {
                 completion = _tailDrainCompletion;
                 firstSetCompletion = _firstSetReadyCompletion;
+                headProbeCompletion = _headProbeReadyCompletion;
                 _firstSetReadyCompletion = null;
+                _headProbeReadyCompletion = null;
                 _captureBoundaryAdmissionState =
                     CaptureBoundaryAdmissionState.Closed;
                 _headBoundaryTicks.Clear();
@@ -503,6 +564,7 @@ namespace AniloxRoll.Monitor.UI.Managers
             }
             completion?.TrySetResult(false);
             firstSetCompletion?.TrySetResult(false);
+            headProbeCompletion?.TrySetResult(false);
         }
 
         private void SetCaptureStartPath(string path)
@@ -589,7 +651,8 @@ namespace AniloxRoll.Monitor.UI.Managers
                 cam => cam.LastFrameStartTicks,
                 out reason,
                 logAligned,
-                logPrefix);
+                logPrefix,
+                CaptureStandbyPhaseToleranceMs);
         }
 
         private bool TryValidateCapturePhase(
@@ -597,7 +660,8 @@ namespace AniloxRoll.Monitor.UI.Managers
             Func<AniloxCamera, long> tickSelector,
             out string reason,
             bool logAligned,
-            string logPrefix)
+            string logPrefix,
+            double toleranceMs = CapturePhaseToleranceMs)
         {
             if (targets == null || targets.Count == 0)
             {
@@ -617,7 +681,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                 })
                 .ToArray();
             return TryValidateCapturePhaseSamples(
-                samples, out reason, logAligned, logPrefix, null);
+                samples, out reason, logAligned, logPrefix, null, toleranceMs);
         }
 
         private static bool TryValidateCapturePhaseSamples(
@@ -625,7 +689,8 @@ namespace AniloxRoll.Monitor.UI.Managers
             out string reason,
             bool logAligned,
             string logPrefix,
-            string sampleSource)
+            string sampleSource,
+            double toleranceMs = CapturePhaseToleranceMs)
         {
             if (samples == null || samples.Count == 0)
             {
@@ -658,7 +723,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                     : 0.0;
                 long spreadTicks = 0;
                 measurable = measurable &&
-                    periodMismatchMs <= CapturePhaseToleranceMs &&
+                    periodMismatchMs <= toleranceMs &&
                     CapturePhaseMath.TryGetCircularSpreadTicks(
                         cameras.Select(cam => cam.FrameStartTicks),
                         periodTicks,
@@ -667,7 +732,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                     ? spreadTicks * 1000.0 / frequency
                     : 0.0;
                 bool aligned = measurable &&
-                    (cameras.Length == 1 || spreadMs <= CapturePhaseToleranceMs);
+                    (cameras.Length == 1 || spreadMs <= toleranceMs);
 
                 if (logAligned || !aligned)
                 {
@@ -676,7 +741,7 @@ namespace AniloxRoll.Monitor.UI.Managers
                         $"cams={string.Join(",", cameras.Select(cam => cam.CameraId))} " +
                         $"periodMs={(periodTicks > 0 && frequency > 0 ? periodTicks * 1000.0 / frequency : 0.0):F3} " +
                         $"periodMismatchMs={periodMismatchMs:F3} spreadTicks={spreadTicks} " +
-                        $"spreadMs={spreadMs:F3} limitMs={CapturePhaseToleranceMs:F3} " +
+                        $"spreadMs={spreadMs:F3} limitMs={toleranceMs:F3} " +
                         $"measurable={measurable} aligned={aligned}" +
                         (string.IsNullOrEmpty(sampleSource)
                             ? string.Empty

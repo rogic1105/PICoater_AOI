@@ -13,24 +13,30 @@ namespace AniloxRoll.DvtRunner
         internal const uint WmGetTextLength = 0x000E;
         internal const uint WmKeyDown = 0x0100;
         internal const uint WmKeyUp = 0x0101;
+        private const uint WmVScroll = 0x0115;
         internal const uint WmLButtonDown = 0x0201;
         internal const uint WmLButtonUp = 0x0202;
         private const uint TcmGetItemCount = 0x1304;
         private const uint TcmGetCurSel = 0x130B;
-        private const int MainTabItemWidth = 104;
-        private const int MainTabItemHeight = 34;
         internal const int VkReturn = 0x0D;
+        internal const int VkEscape = 0x1B;
         internal const int VkHome = 0x24;
         internal const int VkEnd = 0x23;
         internal const int VkUp = 0x26;
         internal const int VkDown = 0x28;
+        internal const int VkF4 = 0x73;
         private const int MkLButton = 0x0001;
+        private const int SbPageUp = 2;
+        private const int SbPageDown = 3;
         private const uint SmtoAbortIfHung = 0x0002;
         private const uint MouseeventfLeftdown = 0x0002;
         private const uint MouseeventfLeftup = 0x0004;
         private const uint MouseeventfWheel = 0x0800;
         private const uint KeyeventfKeyup = 0x0002;
         private const uint ObjidClient = 0xFFFFFFFC;
+        private const int SelflagTakeFocus = 0x1;
+        private const int SelflagTakeSelection = 0x2;
+        private const int SwRestore = 9;
 
         private static readonly Guid IAccessibleGuid =
             new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
@@ -76,11 +82,36 @@ namespace AniloxRoll.DvtRunner
         internal static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int command);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool MoveWindow(
+            IntPtr hWnd,
+            int x,
+            int y,
+            int width,
+            int height,
+            bool repaint);
+
+        [DllImport("user32.dll")]
         internal static extern bool SetCursorPos(int x, int y);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(
             IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        internal static bool RestoreAndMoveWindow(
+            IntPtr handle,
+            int x,
+            int y,
+            int width,
+            int height)
+        {
+            if (handle == IntPtr.Zero || width <= 0 || height <= 0)
+                return false;
+            ShowWindow(handle, SwRestore);
+            return MoveWindow(handle, x, y, width, height, true);
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetClientRect(
@@ -229,30 +260,53 @@ namespace AniloxRoll.DvtRunner
                     point);
         }
 
+        internal static bool ScrollVerticalPage(IntPtr handle, bool down)
+        {
+            if (handle == IntPtr.Zero || !IsWindow(handle))
+                return false;
+
+            IntPtr scrollBar = IntPtr.Zero;
+            EnumChildWindows(
+                handle,
+                (child, parameter) =>
+                {
+                    var className = new StringBuilder(128);
+                    GetClassName(child, className, className.Capacity);
+                    NativeRect rect;
+                    if (className.ToString().IndexOf(
+                            "SCROLLBAR",
+                            StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        GetWindowRect(child, out rect) &&
+                        rect.Bottom - rect.Top > rect.Right - rect.Left)
+                    {
+                        scrollBar = child;
+                        return false;
+                    }
+                    return true;
+                },
+                IntPtr.Zero);
+            if (scrollBar == IntPtr.Zero)
+                return false;
+
+            IntPtr result;
+            return SendMessageTimeout(
+                handle,
+                WmVScroll,
+                new IntPtr(down ? SbPageDown : SbPageUp),
+                scrollBar,
+                SmtoAbortIfHung,
+                1000,
+                out result) != IntPtr.Zero;
+        }
+
         internal static bool SelectMainTab(IntPtr parent, int index)
         {
             IntPtr tab = FindMainTabControl(parent);
             if (tab == IntPtr.Zero)
                 return false;
-            if (SendMessage(
-                tab,
-                TcmGetCurSel,
-                IntPtr.Zero,
-                IntPtr.Zero).ToInt32() == index)
+            if (IsMainTabSelected(parent, index))
                 return true;
-
-            NativeRect windowRect;
-            if (!GetWindowRect(tab, out windowRect))
-                return false;
-
-            SetForegroundWindow(parent);
-            ClickScreenPoint(
-                windowRect.Left +
-                    index * MainTabItemWidth +
-                    MainTabItemWidth / 2,
-                windowRect.Top +
-                    MainTabItemHeight / 2);
-            return true;
+            return TryInvokeTabDefaultAction(tab, index);
         }
 
         internal static bool IsMainTabSelected(IntPtr parent, int index)
@@ -266,9 +320,64 @@ namespace AniloxRoll.DvtRunner
                     IntPtr.Zero).ToInt32() == index;
         }
 
+        private static bool TryInvokeTabDefaultAction(IntPtr tab, int index)
+        {
+            object accessibleObject = null;
+            try
+            {
+                Guid interfaceId = IAccessibleGuid;
+                if (AccessibleObjectFromWindow(
+                        tab,
+                        ObjidClient,
+                        ref interfaceId,
+                        out accessibleObject) != 0)
+                    return false;
+
+                var accessible = accessibleObject as IAccessible;
+                int childId = index + 1;
+                if (accessible == null ||
+                    childId > accessible.accChildCount)
+                    return false;
+                accessible.accSelect(
+                    SelflagTakeFocus | SelflagTakeSelection,
+                    childId);
+                accessible.accDoDefaultAction(childId);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (accessibleObject != null &&
+                    Marshal.IsComObject(accessibleObject))
+                {
+                    Marshal.ReleaseComObject(accessibleObject);
+                }
+            }
+        }
+
         internal static IntPtr FindDescendantWindowByText(
             IntPtr parent,
             string expectedText)
+        {
+            return FindDescendantWindowByTextAndClass(
+                parent, expectedText, string.Empty);
+        }
+
+        internal static IntPtr FindDescendantButtonByText(
+            IntPtr parent,
+            string expectedText)
+        {
+            return FindDescendantWindowByTextAndClass(
+                parent, expectedText, "BUTTON");
+        }
+
+        private static IntPtr FindDescendantWindowByTextAndClass(
+            IntPtr parent,
+            string expectedText,
+            string classNameFragment)
         {
             if (parent == IntPtr.Zero ||
                 string.IsNullOrEmpty(expectedText))
@@ -282,13 +391,22 @@ namespace AniloxRoll.DvtRunner
                     if (!IsWindowVisible(handle))
                         return true;
 
-                    int length = GetWindowTextLength(handle);
-                    if (length <= 0) return true;
+                    if (!string.IsNullOrEmpty(classNameFragment))
+                    {
+                        var className = new StringBuilder(128);
+                        GetClassName(handle, className, className.Capacity);
+                        if (className.ToString().IndexOf(
+                                classNameFragment,
+                                StringComparison.OrdinalIgnoreCase) < 0)
+                            return true;
+                    }
 
-                    var text = new StringBuilder(length + 1);
-                    GetWindowText(handle, text, text.Capacity);
+                    string text;
+                    if (!TryReadWindowText(handle, 100, out text) ||
+                        text.Length == 0)
+                        return true;
                     if (!string.Equals(
-                        text.ToString(),
+                        text,
                         expectedText,
                         StringComparison.Ordinal))
                         return true;
@@ -410,7 +528,11 @@ namespace AniloxRoll.DvtRunner
         private static IntPtr FindMainTabControl(IntPtr parent)
         {
             IntPtr selected = IntPtr.Zero;
-            int selectedWidth = 0;
+            int selectedLeft = int.MaxValue;
+            int selectedTop = int.MaxValue;
+            NativeRect parentRect;
+            if (!GetWindowRect(parent, out parentRect))
+                return IntPtr.Zero;
             EnumChildWindows(
                 parent,
                 delegate(IntPtr handle, IntPtr parameter)
@@ -432,14 +554,19 @@ namespace AniloxRoll.DvtRunner
                         IntPtr.Zero).ToInt32();
                     NativeRect rect;
                     if (count != 3 ||
-                        !GetClientRect(handle, out rect))
+                        !GetWindowRect(handle, out rect) ||
+                        rect.Top > parentRect.Top + 160)
                         return true;
 
-                    int width = rect.Right - rect.Left;
-                    if (width <= selectedWidth)
+                    bool isHigherRow = rect.Top < selectedTop - 4;
+                    bool isSameRow = Math.Abs(rect.Top - selectedTop) <= 4;
+                    bool isPreferredSide = rect.Left < selectedLeft;
+                    if (!isHigherRow &&
+                        (!isSameRow || !isPreferredSide))
                         return true;
                     selected = handle;
-                    selectedWidth = width;
+                    selectedLeft = rect.Left;
+                    selectedTop = rect.Top;
                     return true;
                 },
                 IntPtr.Zero);
@@ -461,6 +588,19 @@ namespace AniloxRoll.DvtRunner
 
         internal static string ReadWindowText(IntPtr handle, int timeoutMs)
         {
+            string text;
+            if (TryReadWindowText(handle, timeoutMs, out text))
+                return text;
+            throw new InvalidOperationException(
+                "Timed out reading control text.");
+        }
+
+        private static bool TryReadWindowText(
+            IntPtr handle,
+            int timeoutMs,
+            out string text)
+        {
+            text = string.Empty;
             IntPtr lengthResult;
             if (SendMessageTimeout(
                 handle,
@@ -470,12 +610,11 @@ namespace AniloxRoll.DvtRunner
                 SmtoAbortIfHung,
                 unchecked((uint)timeoutMs),
                 out lengthResult) == IntPtr.Zero)
-            {
-                throw new InvalidOperationException(
-                    "Timed out reading control text length.");
-            }
+                return false;
 
             int length = Math.Max(0, lengthResult.ToInt32());
+            if (length == 0)
+                return true;
             var buffer = new StringBuilder(length + 1);
             IntPtr textResult;
             if (SendMessageTimeoutText(
@@ -486,11 +625,9 @@ namespace AniloxRoll.DvtRunner
                 SmtoAbortIfHung,
                 unchecked((uint)timeoutMs),
                 out textResult) == IntPtr.Zero)
-            {
-                throw new InvalidOperationException(
-                    "Timed out reading control text.");
-            }
-            return buffer.ToString();
+                return false;
+            text = buffer.ToString();
+            return true;
         }
 
         internal static void PressKey(byte virtualKey)

@@ -2,6 +2,8 @@
   "Id": "physical-smb-backlog-recovery",
   "Name": "SMB 中斷與待傳恢復",
   "Description": "以固定 /32 Loopback 黑洞路由只隔離儲存電腦，期間完成兩輪實際取相，恢復後驗證遠端待傳清空與 heartbeat 回復。",
+  "Category": "bridge",
+  "ControlRefs": [ "lblStorageConn", "lblIoState", "btnLiveGrab", "propertyGridSettings" ],
   "Steps": [
     {
       "Id": "launch",
@@ -125,9 +127,9 @@
     {
       "Id": "local-io-idle",
       "Contract": "H1",
-      "Title": "等待模擬 IO 連線並進入待機",
-      "Action": "wait-element",
-      "Target": "待機",
+      "Title": "等待模擬 IO 完成安全握手",
+      "Action": "wait-log",
+      "Pattern": "\\[OutputHealth\\] resolve code=IoConnection",
       "TimeoutSeconds": 25
     },
     {

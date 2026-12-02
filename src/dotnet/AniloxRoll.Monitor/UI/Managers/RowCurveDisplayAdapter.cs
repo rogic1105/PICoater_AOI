@@ -34,9 +34,17 @@ namespace AniloxRoll.Monitor.UI.Managers
 
         public double RowPitchMm => _chart.RowPitchMm;
         public void SetThresholds(float mean, float max) => _chart.SetThresholds(mean, max);
+        public void SetVisibleMetrics(bool showMean, bool showMax)
+        {
+            _chart.SetVisibleMetrics(showMean, showMax);
+            if (FlowName != null)
+                Core.Services.FlowTrace.Dvt(
+                    $"{FlowName} metrics mean={showMean} max={showMax}");
+        }
         public void SetRowPitchFromSpeed(double speedMPerMin, double lineRateHz)
             => _chart.SetRowPitchFromSpeed(speedMPerMin, lineRateHz);
         public void SetRowPitch(double mmPerRow) => _chart.SetRowPitch(mmPerRow);
+        public void SetExpectedDataLength(int rowCount) => _chart.SetExpectedDataLength(rowCount);
         public void Clear() => _chart.Clear();
 
         private void ApplyDirection()
@@ -93,6 +101,12 @@ namespace AniloxRoll.Monitor.UI.Managers
         {
             ApplyDirection();
             _chart.UpdateData(mean, max);
+        }
+
+        public void UpdateDataPreservingView(float[] mean, float[] max)
+        {
+            ApplyDirection();
+            _chart.UpdateDataPreservingView(mean, max);
         }
 
         public void UpdateDataAndViewRange(float[] mean, float[] max, double topMm, double botMm)

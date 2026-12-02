@@ -1,7 +1,9 @@
 {
   "Id": "physical-fixed-stop-capture",
   "Name": "時間與高度實際取相",
-  "Description": "用本機 IO 模擬器提早送出 START Low，驗證時間與高度停止條件仍由各自的固定目標決定，並完成 Curve、封裝與遠端待傳鏈。",
+  "Description": "用本機 IO 模擬器提早送出 START Low，驗證時間與高度停止條件、瀑布第一列相機集合，並完成 Curve、封裝與遠端待傳鏈。",
+  "Category": "monitor",
+  "ControlRefs": [ "tabPageLiveView", "btnLiveGrab", "camLiveMain", "chartLiveColumn", "chartLiveRow", "propertyGridSettings" ],
   "Steps": [
     {
       "Id": "launch",
@@ -46,6 +48,15 @@
       "TimeoutSeconds": 10
     },
     {
+      "Id": "waterfall-mode",
+      "Contract": "F2",
+      "Title": "固定以瀑布驗證每輪第一列",
+      "Action": "set-property",
+      "Target": "主畫面顯示",
+      "Value": "瀑布",
+      "TimeoutSeconds": 10
+    },
+    {
       "Id": "wait-light-ready",
       "Contract": "H.Light",
       "Title": "等待光源完成 COM 連線",
@@ -87,13 +98,6 @@
       "Target": "總時間(秒)",
       "Value": "10",
       "TimeoutSeconds": 10
-    },
-    {
-      "Id": "reset-time-evidence",
-      "Contract": "F2.Time",
-      "Title": "清除時間模式舊證據",
-      "Action": "reset-evidence",
-      "TimeoutSeconds": 5
     },
     {
       "Id": "io-ip",
@@ -148,6 +152,13 @@
       "TimeoutSeconds": 20
     },
     {
+      "Id": "reset-time-evidence",
+      "Contract": "F2.Time",
+      "Title": "清除時間模式舊證據",
+      "Action": "reset-evidence",
+      "TimeoutSeconds": 5
+    },
+    {
       "Id": "time-request",
       "Contract": "F2.Time",
       "Title": "時間模式接受 START High",
@@ -177,6 +188,14 @@
       "Title": "時間模式首幀集合對齊",
       "Action": "wait-log",
       "Pattern": "capture first-set ready .*aligned=True",
+      "TimeoutSeconds": 30
+    },
+    {
+      "Id": "time-waterfall-band",
+      "Contract": "F2.Time",
+      "Title": "時間模式瀑布第一列相機集合完整",
+      "Action": "wait-log",
+      "Pattern": "WF band first .*cams=.* expected=.* reason=complete",
       "TimeoutSeconds": 30
     },
     {
@@ -282,6 +301,14 @@
       "Title": "高度模式首幀集合對齊",
       "Action": "wait-log",
       "Pattern": "capture first-set ready .*aligned=True",
+      "TimeoutSeconds": 30
+    },
+    {
+      "Id": "height-waterfall-band",
+      "Contract": "F2.Height",
+      "Title": "高度模式瀑布第一列相機集合完整",
+      "Action": "wait-log",
+      "Pattern": "WF band first .*cams=.* expected=.* reason=complete",
       "TimeoutSeconds": 30
     },
     {
