@@ -110,6 +110,11 @@ namespace AniloxRoll.Monitor.UI.Coordinators
                 $"csvArchives={result.CsvBackedArchiveCount} " +
                 $"archiveFallback={result.ArchiveFallbackCount} " +
                 $"legacy={result.LegacyFileCount} " +
+                $"catalog={result.CatalogState} " +
+                $"catalogReadMs={result.CatalogReadMilliseconds} " +
+                $"catalogChangedDays={result.CatalogChangedDays} " +
+                $"catalogWrite={result.CatalogWriteState} " +
+                $"catalogWriteMs={result.CatalogWriteMilliseconds} " +
                 $"enumMs={result.EnumerationMilliseconds} " +
                 $"archiveIndexMs={result.ArchiveIndexMilliseconds} " +
                 $"metadataMs={result.MetadataIndexMilliseconds} " +

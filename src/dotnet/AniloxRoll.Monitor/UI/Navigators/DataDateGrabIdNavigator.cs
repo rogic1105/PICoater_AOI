@@ -135,7 +135,9 @@ namespace AniloxRoll.Monitor.UI.Navigators
             using (StatComboGuard.Enter())
             {
                 object[] ids = BuildGrabIdItems(_getGrabIdInfos());
-                FlowTrace.Log($"RV combo fill count={ids.Length} mode=review-first");
+                string latest = ids.Length > 0 ? Convert.ToString(ids[0]) : "--";
+                FlowTrace.Log(
+                    $"RV combo fill count={ids.Length} latest={latest} mode=review-first");
                 ReplaceItems(_ctx.CbReviewGrabId, ids);
                 ReplaceItems(_ctx.CbDataGrabId, Array.Empty<object>());
                 ReplaceItems(_ctx.CbGrabIdStart, Array.Empty<object>());

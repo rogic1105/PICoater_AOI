@@ -84,6 +84,7 @@
     <Compile Include="Acquisition\CaptureTimestampCoordinator.cs" />
     <Compile Include="Acquisition\CameraSystemManager.cs" />
     <Compile Include="ImageCatalog\ImageMetadata.cs" />
+    <Compile Include="ImageCatalog\ImageCatalogStore.cs" />
     <Compile Include="ImageCatalog\ImageRepository.cs" />
     <Compile Include="Acquisition\Inspection\InspectionData.cs" />
     <Compile Include="Settings\InspectionSettings.cs" />

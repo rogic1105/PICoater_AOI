@@ -78,6 +78,38 @@
       "TimeoutSeconds": 900
     },
     {
+      "Id": "review-catalog-hit-boundary",
+      "Contract": "R1",
+      "Title": "Reset evidence before persistent catalog verification",
+      "Action": "reset-evidence",
+      "TimeoutSeconds": 5
+    },
+    {
+      "Id": "reload-stress-folder",
+      "Contract": "R1",
+      "Title": "Reload the same catalog without rescanning files",
+      "Action": "confirm-folder",
+      "Target": "讀取資料",
+      "Value": "D:\\Anilox\\StressCaptures_30000",
+      "TimeoutSeconds": 900
+    },
+    {
+      "Id": "review-catalog-hit-proof",
+      "Contract": "R1",
+      "Title": "Persistent catalog is reused",
+      "Action": "wait-log",
+      "Pattern": "RV repo scan root=D:\\\\Anilox\\\\StressCaptures_30000 files=[1-9][0-9]* .*catalog=hit",
+      "TimeoutSeconds": 900
+    },
+    {
+      "Id": "review-catalog-hit-first-load",
+      "Contract": "R1",
+      "Title": "Warm catalog still loads the first image",
+      "Action": "wait-log",
+      "Pattern": "RV loadGrab done [0-9]{6}-[0-9]{6}",
+      "TimeoutSeconds": 900
+    },
+    {
       "Id": "review-scroll-boundary",
       "Contract": "R2",
       "Title": "切開快速換序號量測邊界",

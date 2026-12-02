@@ -425,6 +425,9 @@ class ReviewFlowValidator:
             r"^DT list reload range=(?:\d{6}-\d{6})~"
             r"(?P<latest>\d{6}-\d{6})\b"
         )
+        review_combo_pattern = re.compile(
+            r"^RV combo fill count=\d+ latest=(?P<latest>\d{6}-\d{6})\b"
+        )
         for position, reload_time in enumerate(reload_times[1:], start=1):
             reload_end = (
                 reload_times[position + 1]
@@ -439,6 +442,9 @@ class ReviewFlowValidator:
                 range_match = range_pattern.match(line.message)
                 if range_match is not None and latest_in_root is None:
                     latest_in_root = range_match.group("latest")
+                combo_match = review_combo_pattern.match(line.message)
+                if combo_match is not None and latest_in_root is None:
+                    latest_in_root = combo_match.group("latest")
                 if line.message.startswith("RV loadGrab begin") and loaded is None:
                     loaded = grab_id(line.message)
                 if latest_in_root and loaded:

@@ -1787,16 +1787,24 @@ python tools/python/check_review_flows.py [trace.log]    # 預設抓最新 log�
 T1: ui:【讀取資料】鈕（Review）
 T1: RV folder selected root=…
 T1: RV repo scan begin root=…
-Tn: RV repo scan root=… files=N csvRecords=C csvArchives=A archiveFallback=F legacy=L enumMs=E archiveIndexMs=A metadataMs=I periodMs=P ms=M
+Tn: RV repo scan root=… files=N csvRecords=C csvArchives=A archiveFallback=F legacy=L catalog=S catalogReadMs=R catalogChangedDays=D catalogWrite={ok|failed|skip} catalogWriteMs=W enumMs=E archiveIndexMs=A metadataMs=I periodMs=P ms=M
     ← `csvRecords` 是建立封裝影像索引時實際解析的 CSV record 數；純 legacy 目錄沒有 `.acap` 時必為 0，
       報表的 CFG／判定索引仍由後續 `DT stats snapshot` 單次解析，不得在回顧索引重複解析。
     ← `enumMs/archiveIndexMs/metadataMs/periodMs` 是四段可加總的索引成本，用來區分冷磁碟列舉、
       封裝映射、影像 metadata 去重及時序索引；30,000 筆效能修改必須比較各段，不可只看總時間。
+    ← `legacy=L` 固定代表去重後實際可用的舊格式影像筆數；不得因 `catalog=hit` 或重建路徑而改變口徑。
     ← 索引工作在背景執行，UI 不得出現同時窗 `UiStall`；有每日 CSV 的 `.acap` 直接以 CSV
       FileName 建時序索引，不逐包掃 payload。只有沒有 CSV 對應的封裝才計入 `archiveFallback`。
     ← `python tools/python/measure_display_performance.py --latest` 分別統計清單、縮圖換圖與完整圖載入，
       不得把清單掃描耗時誤判成圖片解碼耗時；`--strict` 用於完整效能驗收。
-T1: RV combo fill count=N mode=review-first
+    ← `catalog` 狀態只有 `disabled|rebuilt|hit|incremental|recovered`：非標準日期目錄為 disabled；
+      首次完整掃描為 rebuilt；未變更直接讀索引為 hit；只掃變動日期為 incremental；索引損壞後從
+      原始圖片／封裝重建為 recovered。索引只是可刪除快取，原始產出物永遠是真實來源。
+    ← 索引狀態轉移：Missing+Load→完整掃描+原子寫入；Hit+Load→只反序列化；Stale+Load→保留未變
+      日期+重掃變動日期+原子替換；Corrupt/版本不符+Load→完整重建；寫索引失敗不得阻止資料上畫。
+      日期失效戳必須同時涵蓋日期資料夾和同層每日 CSV，避免新增封裝或補寫 CSV 後仍誤判命中。
+T1: RV combo fill count=N latest=YYMMDD-HHMMSS mode=review-first
+    ← `latest` 是本次回顧索引的最新序號；同次 `RV loadGrab begin` 必須載入相同序號。
 T1: RV catalog ready grabs=N source=image-index
     ← 大量資料的第一張圖不得等待完整報表 CSV 統計。影像索引完成後先用同一份 timestamp 索引建立
       Review 序號清單並顯示最新資料；`DT stats snapshot` 必須晚於第一筆 `RV loadGrab done`。
@@ -2977,10 +2985,10 @@ Tbg capture finalize grab=… archive=….acap atlas=3 atlasBytes=… remoteFile
 
 For Review `Read Data`, a large catalog must become useful in this order:
 
-1. `RV repo scan ... enumMs=... archiveIndexMs=... metadataMs=... periodMs=... ms=...`
-2. `DT stats snapshot ...`
-3. `RV combo fill count=N mode=review-first`
-4. latest `RV loadGrab ... done`
+1. `RV repo scan ... catalog=... catalogReadMs=... catalogChangedDays=... catalogWrite=... catalogWriteMs=... ms=...`
+2. `RV combo fill count=N latest=YYMMDD-HHMMSS mode=review-first`
+3. latest `RV loadGrab ... done`
+4. `DT stats snapshot ...`（報表統計可在第一張圖後完成）
 
 The three report selectors are intentionally deferred until the Report tab is opened. Their
 completion is recorded as `DT combo fill ... mode=deferred` followed by

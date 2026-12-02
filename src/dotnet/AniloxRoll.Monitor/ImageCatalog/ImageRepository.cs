@@ -21,6 +21,11 @@ namespace AniloxRoll.Monitor.Core.Data
         public long ArchiveIndexMilliseconds { get; internal set; }
         public long MetadataIndexMilliseconds { get; internal set; }
         public long PeriodIndexMilliseconds { get; internal set; }
+        public string CatalogState { get; internal set; } = "disabled";
+        public int CatalogChangedDays { get; internal set; }
+        public long CatalogReadMilliseconds { get; internal set; }
+        public long CatalogWriteMilliseconds { get; internal set; }
+        public string CatalogWriteState { get; internal set; } = "skip";
         public long ElapsedMilliseconds { get; internal set; }
     }
 
@@ -52,14 +57,122 @@ namespace AniloxRoll.Monitor.Core.Data
                 return result;
             }
 
+            ImageCatalogProbe catalog = ImageCatalogStore.Probe(rootPath);
+            result.CatalogReadMilliseconds = catalog.ElapsedMilliseconds;
+            result.CatalogChangedDays = catalog.ChangedDays.Count;
+
+            ImageMetadata[] metadata;
+            if (catalog.State == ImageCatalogState.Hit)
+            {
+                metadata = catalog.Metadata;
+                result.CatalogState = "hit";
+            }
+            else if (catalog.State == ImageCatalogState.Stale)
+            {
+                metadata = LoadChangedDays(rootPath, catalog, result);
+                result.CatalogState = "incremental";
+                SaveCatalog(rootPath, catalog.CurrentDays, metadata, result);
+            }
+            else
+            {
+                CatalogScanResult scan = ScanScope(
+                    rootPath, SearchOption.AllDirectories, null);
+                ApplyScanMetrics(result, scan);
+                metadata = scan.Metadata;
+                result.CatalogState = catalog.State == ImageCatalogState.Corrupt
+                    ? "recovered"
+                    : catalog.State == ImageCatalogState.Missing
+                        ? "rebuilt"
+                        : "disabled";
+                if (catalog.CurrentDays.Count > 0)
+                    SaveCatalog(rootPath, catalog.CurrentDays, metadata, result);
+            }
+
+            long phaseStartedAt = watch.ElapsedMilliseconds;
+            Publish(metadata);
+            result.LegacyFileCount = metadata.Count(item =>
+                !CaptureArchiveStore.IsVirtualPath(item.FullPath));
+            result.PeriodIndexMilliseconds =
+                watch.ElapsedMilliseconds - phaseStartedAt;
+
+            watch.Stop();
+            result.FileCount = metadata.Length;
+            result.ElapsedMilliseconds = watch.ElapsedMilliseconds;
+            return result;
+        }
+
+        private static ImageMetadata[] LoadChangedDays(
+            string rootPath,
+            ImageCatalogProbe catalog,
+            ImageRepositoryLoadResult result)
+        {
+            var retained = catalog.Metadata.Where(item =>
+                !catalog.ChangedDays.Contains(item.Timestamp.Date));
+            var changed = new List<ImageMetadata>();
+            foreach (ImageCatalogDayStamp day in catalog.CurrentDays)
+            {
+                if (!catalog.ChangedDays.Contains(day.Day)) continue;
+                string csvPath = Path.Combine(
+                    Path.GetDirectoryName(day.FullPath),
+                    Path.GetFileName(day.FullPath) + ".csv");
+                string[] csvFiles = File.Exists(csvPath)
+                    ? new[] { csvPath }
+                    : new string[0];
+                CatalogScanResult scan = ScanScope(
+                    day.FullPath, SearchOption.TopDirectoryOnly, csvFiles);
+                ApplyScanMetrics(result, scan);
+                changed.AddRange(scan.Metadata);
+            }
+
+            ImageMetadata[] metadata = DeduplicateMetadata(
+                retained.Concat(changed));
+            return metadata;
+        }
+
+        private static void SaveCatalog(
+            string rootPath,
+            IList<ImageCatalogDayStamp> days,
+            ImageMetadata[] metadata,
+            ImageRepositoryLoadResult result)
+        {
+            var watch = Stopwatch.StartNew();
+            result.CatalogWriteState = ImageCatalogStore.Save(
+                rootPath, days, metadata)
+                ? "ok"
+                : "failed";
+            result.CatalogWriteMilliseconds = watch.ElapsedMilliseconds;
+        }
+
+        private void Publish(ImageMetadata[] metadata)
+        {
+            DateTime[] availablePeriods = metadata
+                .Select(x => x.Timestamp)
+                .Distinct()
+                .OrderBy(x => x)
+                .ToArray();
+
+            // Publish complete immutable snapshots together. Readers retain the previous
+            // catalog while a refresh is running and never observe a partial rebuild.
+            _metadataCache = metadata;
+            _availablePeriods = availablePeriods;
+        }
+
+        private static CatalogScanResult ScanScope(
+            string rootPath,
+            SearchOption searchOption,
+            string[] csvFilesOverride)
+        {
+            var result = new CatalogScanResult();
+            var watch = Stopwatch.StartNew();
             // These searches traverse the same large date tree but target disjoint file types.
             // Run them together so a 30,000-grab catalog does not pay three full serial walks.
             Task<string[]> legacyFilesTask = Task.Run(() => Directory.GetFiles(
-                rootPath, CaptureFileNaming.RawJpgGlob, SearchOption.AllDirectories));
+                rootPath, CaptureFileNaming.RawJpgGlob, searchOption));
             Task<string[]> archiveFilesTask = Task.Run(() => Directory.GetFiles(
-                rootPath, "*" + CaptureArchiveStore.Extension, SearchOption.AllDirectories));
-            Task<string[]> csvFilesTask = Task.Run(() => Directory.GetFiles(
-                rootPath, "*.csv", SearchOption.AllDirectories));
+                rootPath, "*" + CaptureArchiveStore.Extension, searchOption));
+            Task<string[]> csvFilesTask = csvFilesOverride == null
+                ? Task.Run(() => Directory.GetFiles(rootPath, "*.csv", searchOption))
+                : Task.FromResult(csvFilesOverride);
             Task.WhenAll(legacyFilesTask, archiveFilesTask, csvFilesTask)
                 .GetAwaiter()
                 .GetResult();
@@ -168,28 +281,54 @@ namespace AniloxRoll.Monitor.Core.Data
             result.MetadataIndexMilliseconds = phaseFinishedAt - phaseStartedAt;
             phaseStartedAt = phaseFinishedAt;
 
-            // Period navigation reads this on every selection change. Build the sorted index once
-            // with the file catalog instead of reparsing and sorting every image on the UI thread.
-            DateTime[] availablePeriods = metadata
-                .Select(x => x.Timestamp)
-                .Distinct()
-                .OrderBy(x => x)
-                .ToArray();
-            result.PeriodIndexMilliseconds =
-                watch.ElapsedMilliseconds - phaseStartedAt;
-
-            // Publish a complete immutable snapshot in one step. While a background refresh runs,
-            // readers continue using the previous catalog rather than observing a half-built list.
-            _metadataCache = metadata;
-            _availablePeriods = availablePeriods;
-
             watch.Stop();
-            result.FileCount = metadata.Length;
+            result.Metadata = metadata;
             result.CsvBackedArchiveCount = csvBackedArchives.Count;
             result.ArchiveFallbackCount = fallbackArchives.Length;
             result.LegacyFileCount = legacyFiles.Length;
-            result.ElapsedMilliseconds = watch.ElapsedMilliseconds;
             return result;
+        }
+
+        private static ImageMetadata[] DeduplicateMetadata(
+            IEnumerable<ImageMetadata> source)
+        {
+            var metadataByKey = new Dictionary<CaptureKey, ImageMetadata>();
+            foreach (ImageMetadata item in source)
+            {
+                var key = new CaptureKey(item.Timestamp, item.CameraId);
+                if (!metadataByKey.TryGetValue(key, out ImageMetadata existing) ||
+                    (!CaptureArchiveStore.IsVirtualPath(existing.FullPath) &&
+                     CaptureArchiveStore.IsVirtualPath(item.FullPath)))
+                {
+                    metadataByKey[key] = item;
+                }
+            }
+            return metadataByKey.Values.ToArray();
+        }
+
+        private static void ApplyScanMetrics(
+            ImageRepositoryLoadResult target,
+            CatalogScanResult scan)
+        {
+            target.CsvRecordCount += scan.CsvRecordCount;
+            target.CsvBackedArchiveCount += scan.CsvBackedArchiveCount;
+            target.ArchiveFallbackCount += scan.ArchiveFallbackCount;
+            target.LegacyFileCount += scan.LegacyFileCount;
+            target.EnumerationMilliseconds += scan.EnumerationMilliseconds;
+            target.ArchiveIndexMilliseconds += scan.ArchiveIndexMilliseconds;
+            target.MetadataIndexMilliseconds += scan.MetadataIndexMilliseconds;
+        }
+
+        private sealed class CatalogScanResult
+        {
+            public ImageMetadata[] Metadata { get; set; } = new ImageMetadata[0];
+            public int CsvRecordCount { get; set; }
+            public int CsvBackedArchiveCount { get; set; }
+            public int ArchiveFallbackCount { get; set; }
+            public int LegacyFileCount { get; set; }
+            public long EnumerationMilliseconds { get; set; }
+            public long ArchiveIndexMilliseconds { get; set; }
+            public long MetadataIndexMilliseconds { get; set; }
         }
 
         private readonly struct CaptureKey : IEquatable<CaptureKey>

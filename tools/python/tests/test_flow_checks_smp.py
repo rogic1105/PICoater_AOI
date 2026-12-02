@@ -783,6 +783,21 @@ class ReviewFlowValidatorTests(unittest.TestCase):
             CheckStatus.FAIL, result(report, "R1.reload-latest").status
         )
 
+    def test_reload_latest_accepts_review_combo_latest_evidence(self):
+        report = ReviewFlowValidator().validate(
+            session(
+                "ui:【讀取資料】鈕（Review）",
+                "RV combo fill count=2 latest=260724-120000 mode=review-first",
+                "RV loadGrab begin 260724-120000（proc=True）",
+                "ui:【讀取資料】鈕（Review）",
+                "RV combo fill count=3 latest=260725-090000 mode=review-first",
+                "RV loadGrab begin 260725-090000（proc=True）",
+            )
+        )
+        self.assertEqual(
+            CheckStatus.PASS, result(report, "R1.reload-latest").status
+        )
+
     def test_review_thumbnail_started_frame_can_finish_before_latest_pending(self):
         report = ReviewFlowValidator().validate(
             session(
